@@ -91,6 +91,8 @@ type SnapState = {
   projectSyncError?: string;
   geometryJobId?: string;
   geometryIdempotencyKey?: string;
+  /** Explicit user request for a NEW paid reconstruction. Never persisted. */
+  reconstructionIntent?: 'new';
   hasHydrated: boolean;
   sessionChecked: boolean;
 
@@ -106,6 +108,7 @@ type SnapState = {
   setProject: (id?: string, name?: string) => void;
   setGeometryJobId: (id?: string) => void;
   setGeometryIdempotencyKey: (key?: string) => void;
+  setReconstructionIntent: (intent?: 'new') => void;
   setHasHydrated: (value: boolean) => void;
   setSessionChecked: (value: boolean) => void;
   loadProject: (project: ServerProject) => void;
@@ -206,6 +209,7 @@ const resetState = () => ({
   projectSyncError: undefined,
   geometryJobId: undefined,
   geometryIdempotencyKey: undefined,
+  reconstructionIntent: undefined,
   hasHydrated: false,
   sessionChecked: false,
   captureMode: 'single' as CaptureMode,
@@ -248,7 +252,7 @@ export const useSnapStore = create<SnapState>()(persist((set, get) => {
   authToken: undefined,
   currentUser: undefined,
 
-  setHeroUri: (heroUri) => set({ heroUri, generatedModelUrl: undefined, generatedModelName: undefined, generatedStlUrl: undefined, generatedProviderKind: undefined, reconstructionQuality: undefined, preprocessingReport: undefined, hiddenSurfaceUncertainty: undefined, reconstructionWarnings: [], modelDownloadUrl: undefined, modelHistory: [], modelHistoryIndex: -1, projectId: undefined, projectName: undefined, projectSyncError: undefined, geometryJobId: undefined, geometryIdempotencyKey: undefined }),
+  setHeroUri: (heroUri) => set({ heroUri, generatedModelUrl: undefined, generatedModelName: undefined, generatedStlUrl: undefined, generatedProviderKind: undefined, reconstructionQuality: undefined, preprocessingReport: undefined, hiddenSurfaceUncertainty: undefined, reconstructionWarnings: [], modelDownloadUrl: undefined, modelHistory: [], modelHistoryIndex: -1, projectId: undefined, projectName: undefined, projectSyncError: undefined, geometryJobId: undefined, geometryIdempotencyKey: undefined, reconstructionIntent: undefined }),
   setCutoutUri: (cutoutUri) => set({ cutoutUri }),
   setTargetLabel: (targetLabel) => set({ targetLabel }),
   addCaptured: (image) => set((state) => ({ captured: [...state.captured, image] })),
@@ -259,6 +263,7 @@ export const useSnapStore = create<SnapState>()(persist((set, get) => {
   setProject: (projectId, projectName) => set({ projectId, projectName, projectSyncError: undefined }),
   setGeometryJobId: (geometryJobId) => set({ geometryJobId }),
   setGeometryIdempotencyKey: (geometryIdempotencyKey) => set({ geometryIdempotencyKey }),
+  setReconstructionIntent: (reconstructionIntent) => set({ reconstructionIntent }),
   setHasHydrated: (hasHydrated) => set({ hasHydrated }),
   loadProject: (project) => set(() => {
     const { history, index } = historyFromProject(project);
@@ -300,7 +305,7 @@ export const useSnapStore = create<SnapState>()(persist((set, get) => {
     return revision ? { modelHistoryIndex: next.index, generatedModelUrl: revision.url, generatedModelName: revision.name, generatedStlUrl: revision.stlUrl, generatedProviderKind: revision.providerKind, modelDownloadUrl: revision.url, modelUrl: revision.url } : {};
   }); syncCursor(); },
   setModelLinks: (modelUrl, downloadUrl) => set({ modelUrl, downloadUrl, generatedModelUrl: modelUrl }),
-  clear: () => set(resetState()),
+  clear: () => set({ ...resetState(), hasHydrated: get().hasHydrated, sessionChecked: get().sessionChecked }),
 
   setCaptureMode: (captureMode) => set({ captureMode }),
   setCapture: (heroUri, burstUris = []) => set({ heroUri, burstUris }),
@@ -346,7 +351,7 @@ export const useSnapStore = create<SnapState>()(persist((set, get) => {
   setSelectedPrinter: (selectedPrinter) => set({ selectedPrinter }),
   setPrintRequest: (printRequest) => set({ printRequest }),
   setSharedDesign: (sharedDesign) => set({ sharedDesign }),
-  reset: () => set(resetState()),
+  reset: () => set({ ...resetState(), hasHydrated: get().hasHydrated, sessionChecked: get().sessionChecked }),
   };
 }, {
   name: 'dragonfly-alpha-result',

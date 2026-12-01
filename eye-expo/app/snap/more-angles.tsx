@@ -8,6 +8,7 @@ export default function MoreAnglesScreen() {
   const cutoutUri = useSnapStore((s) => s.cutoutUri);
   const targetLabel = useSnapStore((s) => s.targetLabel);
   const captured = useSnapStore((s) => s.captured);
+  const setReconstructionIntent = useSnapStore((s) => s.setReconstructionIntent);
   const imageUri = cutoutUri || heroUri;
 
   return (
@@ -25,7 +26,7 @@ export default function MoreAnglesScreen() {
           <Text style={styles.buttonText}>Capture Another View</Text>
         </Pressable>
 
-        <Pressable style={styles.secondaryButton} onPress={() => router.push('/snap/reconstruct')}>
+        <Pressable style={styles.secondaryButton} onPress={() => { setReconstructionIntent('new'); router.push('/snap/reconstruct'); }}>
           <Text style={styles.buttonText}>Use Current Photo</Text>
         </Pressable>
 

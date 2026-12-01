@@ -5,6 +5,7 @@ import { useSnapStore } from '../../src/lib/useSnapStore';
 import { AiMeshEditor } from '../../src/components/AiMeshEditor';
 import { ProjectPanel } from '../../src/components/ProjectPanel';
 import { fetchProjectArtifact, isProjectArtifact, openArtifact } from '../../src/lib/artifactClient';
+import { getProject } from '../../src/lib/projectsApi';
 
 function WebGlbViewer({ url, token }: { url: string; token?: string }) {
   const viewerRef = useRef<any>(null);
@@ -85,31 +86,53 @@ export default function ViewerScreen() {
   const generatedModelUrl = useSnapStore((s) => s.generatedModelUrl);
   const generatedModelName = useSnapStore((s) => s.generatedModelName);
   const authToken = useSnapStore((s) => s.authToken);
+  const projectId = useSnapStore((s) => s.projectId);
+  const loadProject = useSnapStore((s) => s.loadProject);
   const modelDownloadUrl = useSnapStore((s) => s.modelDownloadUrl);
   const modelHistory = useSnapStore((s) => s.modelHistory);
   const modelHistoryIndex = useSnapStore((s) => s.modelHistoryIndex);
   const generatedStlUrl = useSnapStore((s) => s.generatedStlUrl);
+  const [recovering, setRecovering] = useState(false);
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
   const unavailableReason = modelHistory[modelHistoryIndex]?.unavailableReason;
   const modelUrl = generatedModelUrl?.startsWith('http') ? generatedModelUrl : undefined;
   const downloadUrl = modelDownloadUrl?.startsWith('http') ? modelDownloadUrl : modelUrl;
+
+  const reloadSavedProject = async () => {
+    if (!projectId || !authToken) return;
+    setRecovering(true);
+    setRecoveryError(null);
+    try {
+      const res = await getProject(authToken, projectId);
+      loadProject(res.project);
+    } catch (error: any) {
+      setRecoveryError(error?.message || 'The saved project could not be reloaded. Check your connection and try again.');
+    } finally {
+      setRecovering(false);
+    }
+  };
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
       <Text style={styles.title}>3D Preview</Text>
       <Text style={styles.subtitle}>{generatedModelName || `${targetLabel || 'Object'} model`}</Text>
       <View key={modelUrl || 'unavailable'} style={styles.viewerBox}>
-        {modelUrl && Platform.OS === 'web' ? <WebGlbViewer key={modelUrl} url={modelUrl} token={authToken} /> : <View style={styles.unavailable}><Text style={styles.unavailableText}>{modelUrl ? 'Interactive 3D viewing is available on web.' : 'No generated model is available.'}</Text></View>}
+        {modelUrl && Platform.OS === 'web' ? <WebGlbViewer key={modelUrl} url={modelUrl} token={authToken} /> : <View style={styles.unavailable}><Text style={styles.unavailableText}>{modelUrl ? 'Interactive 3D viewing is available on web.' : 'No model is loaded in this session.'}</Text></View>}
       </View>
-      <Text style={styles.label}>{targetLabel || 'Object'} {modelUrl ? '3D model' : 'model unavailable'}</Text>
-      <Text style={styles.note}>{modelUrl ? 'Drag to rotate. Pinch or scroll to zoom.' : 'Return to generation and retry.'}</Text>
+      <Text style={styles.label}>{targetLabel || 'Object'} {modelUrl ? '3D model' : 'model not loaded'}</Text>
+      <Text style={styles.note}>{modelUrl ? 'Drag to rotate. Pinch or scroll to zoom.' : projectId && authToken ? 'Your generated model is saved with your project. Reload it below — no new AI generation is needed.' : authToken ? 'Open a saved model from My Projects, or return to generation.' : 'Sign in to reopen saved models, or return to generation.'}</Text>
       {unavailableReason ? <Text style={styles.note}>This revision cannot be opened: {unavailableReason}. Use Undo or Reset to return to an available revision.</Text> : null}
+      {recoveryError ? <Text accessibilityRole="alert" style={styles.errorNote}>{recoveryError}</Text> : null}
       {modelUrl || modelHistory.length ? <AiMeshEditor /> : null}
       <ProjectPanel />
       <View style={styles.actions}>
+        {!modelUrl && projectId && authToken ? <Pressable style={styles.primaryButton} disabled={recovering} onPress={() => void reloadSavedProject()}><Text style={styles.buttonText}>{recovering ? 'Reloading…' : 'Reload Saved Model'}</Text></Pressable> : null}
+        {!modelUrl && authToken ? <Pressable style={styles.secondaryButton} onPress={() => router.push('/account')}><Text style={styles.buttonText}>My Projects</Text></Pressable> : null}
+        {!modelUrl && !authToken ? <Pressable style={styles.primaryButton} onPress={() => router.push('/account')}><Text style={styles.buttonText}>Sign In</Text></Pressable> : null}
         {downloadUrl ? <Pressable style={styles.primaryButton} onPress={() => void openArtifact(downloadUrl, authToken, generatedModelName || 'dragonfly-model.glb')}><Text style={styles.buttonText}>Open / Download GLB</Text></Pressable> : null}
         {generatedStlUrl && modelUrl ? <Pressable style={styles.secondaryButton} onPress={() => void openArtifact(generatedStlUrl, authToken, generatedModelName?.replace(/\.glb$/i, '.stl') || 'dragonfly-model.stl')}><Text style={styles.buttonText}>Download STL (mm)</Text></Pressable> : null}
-        {!modelUrl ? <Pressable style={styles.primaryButton} onPress={() => router.replace('/snap/reconstruct')}><Text style={styles.buttonText}>Retry Generation</Text></Pressable> : null}
-        <Pressable style={styles.primaryButton} onPress={() => router.push('/snap/result')}><Text style={styles.buttonText}>Back to Result</Text></Pressable>
+        {!modelUrl ? <Pressable style={styles.darkButton} onPress={() => router.replace('/snap/reconstruct')}><Text style={styles.buttonText}>Return to Generation</Text></Pressable> : null}
+        <Pressable style={modelUrl ? styles.primaryButton : styles.darkButton} onPress={() => router.push('/snap/result')}><Text style={styles.buttonText}>Back to Result</Text></Pressable>
       </View>
     </ScrollView>
   );
@@ -128,6 +151,7 @@ const styles = StyleSheet.create({
   unavailableText: { color: '#c8d0e7', textAlign: 'center', fontWeight: '700' },
   label: { color: '#fff', fontSize: 20, fontWeight: '800', textAlign: 'center' },
   note: { color: '#c8d0e7', textAlign: 'center', marginTop: 10, maxWidth: 360, lineHeight: 20 },
+  errorNote: { color: '#ff9a9a', textAlign: 'center', marginTop: 10, maxWidth: 360, lineHeight: 20 },
   actions: { width: '100%', maxWidth: 310, gap: 12, marginTop: 24 },
   primaryButton: { backgroundColor: '#18c6d1', paddingVertical: 15, borderRadius: 12, alignItems: 'center' },
   secondaryButton: { backgroundColor: '#5b5f97', paddingVertical: 15, borderRadius: 12, alignItems: 'center' },

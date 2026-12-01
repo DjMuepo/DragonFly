@@ -11,6 +11,7 @@ export default function ProcessScreen() {
   const imageUri = cutoutUri || heroUri;
   const setTargetLabel = useSnapStore((s) => s.setTargetLabel);
   const addCaptured = useSnapStore((s) => s.addCaptured);
+  const setReconstructionIntent = useSnapStore((s) => s.setReconstructionIntent);
 
   const [loading, setLoading] = useState(true);
   const [result, setResult] = useState<DetectionResult | null>(null);
@@ -84,7 +85,7 @@ export default function ProcessScreen() {
           <Text style={styles.next}>Ready to generate a 3D model from this photo.</Text>
 
           <View style={styles.actions}>
-            <Pressable style={styles.primaryButton} onPress={() => router.push('/snap/reconstruct')}>
+            <Pressable style={styles.primaryButton} onPress={() => { setReconstructionIntent('new'); router.push('/snap/reconstruct'); }}>
               <Text style={styles.buttonText}>Generate 3D</Text>
             </Pressable>
 

@@ -1,9 +1,19 @@
 import json
+import os
+import tempfile
 from pathlib import Path
 
 import numpy as np
 import trimesh
 from fastapi.testclient import TestClient
+
+# Isolate the suite from any developer-local database whose accumulated guest
+# quota would otherwise make the unauthenticated generate call return 429.
+os.environ.update(
+    EYE_DATA_DIR=tempfile.mkdtemp(prefix="dragonfly-editing-"),
+    EYE_STORAGE_DURABLE="1",
+    EYE_SIGNING_SECRET="test-signing-secret",
+)
 
 import app.runtime as runtime
 runtime.migrate_legacy_storage = lambda settings: {"copied_files": 0, "conflicts": 0, "database_copied": False}

@@ -20,6 +20,7 @@ export default function ResultScreen() {
   const reconstructionWarnings = useSnapStore((s) => s.reconstructionWarnings);
   const modelDownloadUrl = useSnapStore((s) => s.modelDownloadUrl);
   const clear = useSnapStore((s) => s.clear);
+  const setReconstructionIntent = useSnapStore((s) => s.setReconstructionIntent);
   const imageUri = cutoutUri || heroUri;
   const [message, setMessage] = useState<string | null>(null);
   const downloadUrl = modelDownloadUrl || generatedModelUrl;
@@ -59,10 +60,10 @@ export default function ResultScreen() {
       </View>
       {message ? <Text style={styles.message}>{message}</Text> : null}
       <View style={styles.actions}>
-        {hasModel ? <Pressable style={styles.primaryButton} onPress={() => router.push('/snap/viewer')}><Text style={styles.buttonText}>View 3D</Text></Pressable> : <Pressable style={styles.primaryButton} onPress={() => router.replace('/snap/reconstruct')}><Text style={styles.buttonText}>Retry Generation</Text></Pressable>}
+        {hasModel ? <Pressable style={styles.primaryButton} onPress={() => router.push('/snap/viewer')}><Text style={styles.buttonText}>View 3D</Text></Pressable> : <Pressable style={styles.primaryButton} onPress={() => { setReconstructionIntent('new'); router.replace('/snap/reconstruct'); }}><Text style={styles.buttonText}>Retry Generation</Text></Pressable>}
         {hasModel ? <Pressable style={styles.secondaryButton} onPress={() => onDownload(downloadUrl)}><Text style={styles.buttonText}>Download GLB</Text></Pressable> : null}
         {hasModel && generatedStlUrl ? <Pressable style={styles.secondaryButton} onPress={() => onDownload(generatedStlUrl)}><Text style={styles.buttonText}>Download STL</Text></Pressable> : null}
-        {hasModel && reconstructionWarnings.length ? <Pressable style={styles.darkButton} onPress={() => router.replace('/snap/reconstruct')}><Text style={styles.buttonText}>Retry Reconstruction</Text></Pressable> : null}
+        {hasModel && reconstructionWarnings.length ? <Pressable style={styles.darkButton} onPress={() => { setReconstructionIntent('new'); router.replace('/snap/reconstruct'); }}><Text style={styles.buttonText}>Retry Reconstruction (new AI run)</Text></Pressable> : null}
         <Pressable style={styles.darkButton} onPress={() => { clear(); router.push('/'); }}><Text style={styles.buttonText}>New Scan</Text></Pressable>
       </View>
     </ScrollView>

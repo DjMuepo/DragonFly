@@ -28,7 +28,7 @@ export default function HomeScreen() {
         {generatedModelUrl ? <Pressable style={styles.secondaryButton} onPress={() => router.push('/snap/result')}>
           <Text style={styles.secondaryText}>Last Result</Text>
         </Pressable> : null}
-        {geometryJobId || geometryIdempotencyKey ? <Pressable style={styles.secondaryButton} onPress={() => router.push('/snap/reconstruct')}>
+        {(geometryJobId || geometryIdempotencyKey) && !generatedModelUrl ? <Pressable style={styles.secondaryButton} onPress={() => router.push('/snap/reconstruct')}>
           <Text style={styles.secondaryText}>Resume Reconstruction</Text>
         </Pressable> : null}
         <Pressable style={styles.secondaryButton} onPress={() => router.push('/account')}>

@@ -2,6 +2,7 @@ import { useSnapStore } from './useSnapStore';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Crypto from 'expo-crypto';
 import { retryInterruptedRequest } from './betaRecovery';
+import { describeGeometryError, parseErrorBody } from './geometryErrors';
 
 export type GeometryResponse = {
   ok: boolean;
@@ -51,6 +52,11 @@ export type GeometryResponse = {
     status: 'warning' | 'not_flagged';
     fidelity_verified: false;
     warnings: string[];
+    geometry_object_count?: number | null;
+    connected_surface_count?: number | null;
+    connected_component_count?: number | null;
+    large_disconnected_surfaces?: number | null;
+    capture_guidance?: string[];
     limitation: string;
   };
 };
@@ -118,19 +124,33 @@ export class GeometryJobFailed extends Error {
   code?: string;
   providerKind?: string;
   constructor(job: GeometryJobResponse) {
-    super(`Generation failed — Job DF-${job.job_id}: ${job.error || `${job.provider} reconstruction failed`}`);
+    const friendly = describeGeometryError({ code: job.error_code, message: job.error });
+    super(job.error_code ? friendly.message : `Generation failed — Job DF-${job.job_id}: ${job.error || `${job.provider} reconstruction failed`}`);
     this.code = job.error_code;
     this.providerKind = job.provider_kind;
   }
 }
 
-async function failureMessage(res: Response, label: string): Promise<string> {
+export class GeometryRequestError extends Error {
+  status: number;
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function requestError(res: Response, label: string): Promise<GeometryRequestError> {
   if (res.status === 401 && useSnapStore.getState().authToken) {
     useSnapStore.getState().setAuth(undefined, undefined);
-    return 'Your session expired. Sign in again to keep saving your work.';
+    return new GeometryRequestError('Your session expired. Sign in again to keep saving your work.', 401);
   }
   const text = await res.text().catch(() => '');
-  return `${label} (${res.status}): ${text}`;
+  const parsed = parseErrorBody(text);
+  const friendly = describeGeometryError({ status: res.status, code: parsed.code, message: parsed.message });
+  const message = parsed.code || res.status === 401 ? friendly.message : `${label} (${res.status}): ${parsed.message || text}`;
+  return new GeometryRequestError(message, res.status, parsed.code);
 }
 
 async function postWithRetry(url: string, init: RequestInit): Promise<Response> {
@@ -172,7 +192,7 @@ async function waitForGeometryJob(job: GeometryJobResponse, onProgress?: (job: G
         await new Promise((resolve) => setTimeout(resolve, 2000));
       }
     }
-    if (!response || !response.ok) throw new Error(response ? await failureMessage(response, 'Geometry job lookup failed') : 'Geometry job lookup failed');
+    if (!response || !response.ok) throw response ? await requestError(response, 'Geometry job lookup failed') : new GeometryRequestError('Geometry job lookup failed', 0);
     current = (await response.json()) as GeometryJobResponse;
   }
   throw new Error('Geometry generation timed out before the backend returned a model.');
@@ -200,7 +220,12 @@ export async function generateGeometryFromImage(params: { imageUri?: string; lab
     form.append('image', { uri: params.imageUri, name: 'scan.jpg', type: 'image/jpeg' } as any);
   }
   const res = await postWithRetry(`${getGeometryApiBase()}/v1/geometry/generate-from-image`, { method: 'POST', body: form, headers: { ...authHeaders(), 'Idempotency-Key': idempotencyKey } });
-  if (!res.ok) throw new Error(await failureMessage(res, 'Geometry backend failed'));
+  if (!res.ok) {
+    // The backend definitively rejected this submission (no job exists), so the
+    // pending record must not survive to authorize a later automatic re-send.
+    await AsyncStorage.removeItem(pendingKey);
+    throw await requestError(res, 'Geometry backend failed');
+  }
   const initial = (await res.json()) as GeometryJobResponse;
   await AsyncStorage.setItem(pendingKey, JSON.stringify({ idempotencyKey, jobId: initial.job_id, label, imageUri: params.imageUri }));
   try {
@@ -218,7 +243,7 @@ export async function generateGeometryFromImage(params: { imageUri?: string; lab
 
 export async function resumeGeometryJob(jobId: string, onProgress?: (job: GeometryJobResponse) => void): Promise<GeometryResponse> {
   const response = await timedFetch(`${getGeometryApiBase()}/v1/geometry/jobs/${encodeURIComponent(jobId)}`, { headers: authHeaders() });
-  if (!response.ok) throw new Error(await failureMessage(response, 'Could not resume the existing reconstruction job'));
+  if (!response.ok) throw await requestError(response, 'Could not resume the existing reconstruction job');
   try {
     const result = await waitForGeometryJob((await response.json()) as GeometryJobResponse, onProgress);
     await AsyncStorage.removeItem('dragonfly.pending-reconstruction');
@@ -232,7 +257,7 @@ export async function resumeGeometryJob(jobId: string, onProgress?: (job: Geomet
 export async function findGeometryJobByKey(key: string): Promise<GeometryJobResponse | null> {
   const response = await timedFetch(`${getGeometryApiBase()}/v1/geometry/idempotency`, { headers: { ...authHeaders(), 'Idempotency-Key': key } });
   if (response.status === 404) return null;
-  if (!response.ok) throw new Error(await failureMessage(response, 'Could not recover the existing reconstruction request'));
+  if (!response.ok) throw await requestError(response, 'Could not recover the existing reconstruction request');
   return response.json() as Promise<GeometryJobResponse>;
 }
 
@@ -252,7 +277,7 @@ export async function editGeometry(params: { label?: string; modelUrl?: string; 
     headers: { 'Content-Type': 'application/json', ...authHeaders(), 'Idempotency-Key': newIdempotencyKey() },
     body: JSON.stringify({ label: params.label || 'Object', model_url: params.modelUrl, prompt: params.prompt, project_id: params.projectId }),
   });
-  if (!res.ok) throw new Error(await failureMessage(res, 'Edit backend failed'));
+  if (!res.ok) throw await requestError(res, 'Edit backend failed');
   return waitForGeometryJob((await res.json()) as GeometryJobResponse);
 }
 
@@ -262,7 +287,7 @@ export async function calibrateGeometry(params: { label?: string; modelUrl: stri
     headers: { 'Content-Type': 'application/json', ...authHeaders(), 'Idempotency-Key': newIdempotencyKey() },
     body: JSON.stringify({ label: params.label || 'Object', model_url: params.modelUrl, measurement: params.measurement, project_id: params.projectId }),
   });
-  if (!res.ok) throw new Error(await failureMessage(res, 'Calibration failed'));
+  if (!res.ok) throw await requestError(res, 'Calibration failed');
   return waitForGeometryJob((await res.json()) as GeometryJobResponse);
 }
 

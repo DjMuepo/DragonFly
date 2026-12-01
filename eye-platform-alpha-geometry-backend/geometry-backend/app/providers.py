@@ -352,12 +352,18 @@ class ReplicateGPUProvider:
         _log_provider_event(request, "replicate_output_downloaded", prediction_id=prediction_id, downloaded_bytes=local_path.stat().st_size)
         import trimesh
 
-        mesh = trimesh.load(local_path, force="mesh")
+        loaded = trimesh.load(local_path)
+        if isinstance(loaded, trimesh.Scene):
+            geometry_object_count = len(loaded.geometry)
+            mesh = loaded.to_geometry() if hasattr(loaded, "to_geometry") else trimesh.util.concatenate(tuple(loaded.dump()))
+        else:
+            geometry_object_count = 1
+            mesh = loaded
         local_path.unlink(missing_ok=True)
 
         model_name, model_path = export_trimesh(mesh, request.label, models_dir)
         validation = validate_for_print(mesh, "unknown")
-        reconstruction_quality = assess_reconstruction(mesh)
+        reconstruction_quality = assess_reconstruction(mesh, geometry_object_count=geometry_object_count)
         _log_provider_event(request, "mesh_exported", prediction_id=prediction_id, model_name=model_name, glb_bytes=model_path.stat().st_size, stl_bytes=model_path.with_suffix(".stl").stat().st_size, watertight=validation["watertight"], reconstruction_quality=reconstruction_quality, status="ok")
         return ReconstructionOutput(
             engine=self.name,

@@ -1,12 +1,20 @@
 import { Alert, Platform, View, Text, StyleSheet, Image, Pressable, ActivityIndicator, ScrollView } from 'react-native';
 import { useRouter } from 'expo-router';
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
+import React from 'react';
 import { useSnapStore } from '../../src/lib/useSnapStore';
 import { revisionFromResult } from '../../src/lib/revisionFromResult';
 import { ProjectPanel } from '../../src/components/ProjectPanel';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { findGeometryJobByKey, generateGeometryFromImage, GeometryJobFailed, newIdempotencyKey, resumeGeometryJob } from '../../src/lib/geometryApi';
-import { reconstructionRecovery, requiresPaidRetryConfirmation } from '../../src/lib/betaRecovery';
+import { findGeometryJobByKey, generateGeometryFromImage, GeometryJobFailed, GeometryRequestError, newIdempotencyKey, resumeGeometryJob, type GeometryResponse } from '../../src/lib/geometryApi';
+import { requiresPaidRetryConfirmation } from '../../src/lib/betaRecovery';
+import { planReconstruction } from '../../src/lib/reconstructionPlan';
+import { describeGeometryError, type GeometryErrorDescription } from '../../src/lib/geometryErrors';
+import { getProject } from '../../src/lib/projectsApi';
+
+const PENDING_KEY = 'dragonfly.pending-reconstruction';
+
+type Stage = 'initializing' | 'idle' | 'building' | 'ready' | 'error';
 
 export default function ReconstructScreen() {
   const router = useRouter();
@@ -14,168 +22,221 @@ export default function ReconstructScreen() {
   const cutoutUri = useSnapStore((s) => s.cutoutUri);
   const targetLabel = useSnapStore((s) => s.targetLabel);
   const clear = useSnapStore((s) => s.clear);
-  const setGeneratedModel = useSnapStore((s) => s.setGeneratedModel);
-  const setGeneratedExport = useSnapStore((s) => s.setGeneratedExport);
-  const setReconstructionDetails = useSnapStore((s) => s.setReconstructionDetails);
   const reconstructionWarnings = useSnapStore((s) => s.reconstructionWarnings);
-  const initializeModelHistory = useSnapStore((s) => s.initializeModelHistory);
-  const setJobResultLinks = useSnapStore((s) => s.setJobResultLinks);
-  const setProject = useSnapStore((s) => s.setProject);
-  const geometryJobId = useSnapStore((s) => s.geometryJobId);
-  const geometryIdempotencyKey = useSnapStore((s) => s.geometryIdempotencyKey);
-  const setGeometryJobId = useSnapStore((s) => s.setGeometryJobId);
-  const setGeometryIdempotencyKey = useSnapStore((s) => s.setGeometryIdempotencyKey);
-  const hasHydrated = useSnapStore((s) => s.hasHydrated);
+  const generatedModelUrl = useSnapStore((s) => s.generatedModelUrl);
+  const projectId = useSnapStore((s) => s.projectId);
   const authToken = useSnapStore((s) => s.authToken);
+  const hasHydrated = useSnapStore((s) => s.hasHydrated);
+  const sessionChecked = useSnapStore((s) => s.sessionChecked);
   const imageUri = cutoutUri || heroUri;
+  const storeReady = hasHydrated && sessionChecked;
 
-  const [stage, setStage] = useState<'building' | 'ready' | 'error'>('building');
-  const [error, setError] = useState<string | null>(null);
+  const [stage, setStage] = useState<Stage>('initializing');
+  const [idleReason, setIdleReason] = useState<'no-image' | 'needs-user-action'>('needs-user-action');
+  const [errorInfo, setErrorInfo] = useState<GeometryErrorDescription | null>(null);
   const [uncertainOutcome, setUncertainOutcome] = useState(false);
   const [modelName, setModelName] = useState<string | null>(null);
   const [engine, setEngine] = useState<string | null>(null);
   const [progress, setProgress] = useState(0);
   const [qualityMode, setQualityMode] = useState<'FAST' | 'STANDARD' | 'HIGH_QUALITY'>('STANDARD');
-  const [activeQualityMode, setActiveQualityMode] = useState<'FAST' | 'STANDARD' | 'HIGH_QUALITY'>('STANDARD');
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [stageDetail, setStageDetail] = useState('');
   const [attempt, setAttempt] = useState(0);
   const activeJobId = useRef<string | null>(null);
+  const activeQualityMode = useRef<'FAST' | 'STANDARD' | 'HIGH_QUALITY'>('STANDARD');
 
-  useEffect(() => {
+  React.useEffect(() => {
+    if (!storeReady) return;
     let alive = true;
+    const store = () => useSnapStore.getState();
+
+    const applyResult = (result: GeometryResponse) => {
+      if (!alive) return;
+      const state = store();
+      state.setGeneratedModel(result.model_url, result.model_name);
+      state.setGeneratedExport(result.stl_download_url, result.provider_kind);
+      const quality = result.reconstruction_quality;
+      const warnings = quality ? [...quality.warnings, ...(quality.capture_guidance || []), quality.limitation] : [];
+      state.setReconstructionDetails(result.quality_mode, result.preprocessing, result.hidden_surface_uncertainty, warnings);
+      state.initializeModelHistory({ ...revisionFromResult(result), summary: 'Original reconstructed model' });
+      state.setProject(result.project_id, result.label || state.targetLabel || 'Object');
+      // Keep the completed job id: it makes refresh/back-navigation resume this
+      // finished job instead of ever creating a new paid prediction.
+      state.setGeometryJobId(result.job_id);
+      state.setJobResultLinks(result.model_url, result.download_url);
+      setModelName(result.model_name);
+      setEngine(`${result.engine} (${result.provider_kind})`);
+      setStage('ready');
+    };
+
+    const failWith = (err: any) => {
+      if (!alive) return;
+      const state = store();
+      if (err instanceof GeometryJobFailed) {
+        const uncertain = requiresPaidRetryConfirmation(err.code, err.providerKind);
+        setUncertainOutcome(uncertain);
+        if (!uncertain) {
+          // Terminal job failure: forget the identifiers so the planner shows an
+          // explicit "Generate" action instead of resuming a dead job.
+          state.setGeometryJobId(undefined);
+          state.setGeometryIdempotencyKey(undefined);
+        }
+      } else {
+        setUncertainOutcome(false);
+      }
+      const hasSavedModel = !!(state.projectId || state.generatedModelUrl);
+      setErrorInfo(describeGeometryError({
+        status: err instanceof GeometryRequestError ? err.status : undefined,
+        code: err?.code,
+        message: err?.message,
+        hasSavedModel,
+      }));
+      setStage('error');
+    };
 
     async function run() {
-      let savedJobId = useSnapStore.getState().geometryJobId;
-      let savedKey = useSnapStore.getState().geometryIdempotencyKey;
-      let savedImageUri = imageUri;
-      if (!savedJobId && !savedKey) {
-        try {
-          const pending = await AsyncStorage.getItem('dragonfly.pending-reconstruction');
-          if (pending) {
-            const parsed = JSON.parse(pending);
-            savedJobId = parsed.jobId || undefined;
-            savedKey = parsed.idempotencyKey || undefined;
-            savedImageUri = savedImageUri || parsed.imageUri || undefined;
-            setGeometryIdempotencyKey(savedKey);
-            setGeometryJobId(savedJobId);
-          }
-        } catch {
-          setError('A saved reconstruction request could not be restored. Start a new scan.');
-        }
+      const state = store();
+      let savedJobId = state.geometryJobId;
+      let savedKey = state.geometryIdempotencyKey;
+      let savedImageUri = state.cutoutUri || state.heroUri;
+      let pending: { jobId?: string; idempotencyKey?: string; imageUri?: string } | null = null;
+      try {
+        const raw = await AsyncStorage.getItem(PENDING_KEY);
+        pending = raw ? JSON.parse(raw) : null;
+      } catch {
+        pending = null;
       }
-      if (!savedJobId && savedKey) {
-        const accepted = await findGeometryJobByKey(savedKey);
-        if (accepted) {
-          savedJobId = accepted.job_id;
-          setGeometryJobId(savedJobId);
-        }
+      if (!savedJobId && pending?.jobId) {
+        savedJobId = pending.jobId;
+        state.setGeometryJobId(savedJobId);
       }
-      if (!savedImageUri && !savedJobId) {
-        setStage('error');
-        setError('No image found. Start a new scan and try again.');
+      if (!savedKey && pending?.idempotencyKey) {
+        savedKey = pending.idempotencyKey;
+        state.setGeometryIdempotencyKey(savedKey);
+      }
+      savedImageUri = savedImageUri || pending?.imageUri || undefined;
+
+      const plan = planReconstruction({
+        intent: state.reconstructionIntent,
+        completedModelUrl: state.generatedModelUrl,
+        jobId: savedJobId,
+        idempotencyKey: savedKey,
+        hasImage: !!savedImageUri,
+        hasPendingSubmission: !!pending,
+      });
+      if (!alive) return;
+
+      if (plan.action === 'show-existing') {
+        setModelName(state.generatedModelName || null);
+        setEngine(state.generatedProviderKind ? `saved model (${state.generatedProviderKind})` : null);
+        setStage('ready');
+        return;
+      }
+      if (plan.action === 'await-action') {
+        setIdleReason(plan.reason);
+        setStage('idle');
         return;
       }
 
+      const onProgress = (job: { job_id: string; progress: number; provider: string; provider_kind: string; stage_detail?: string }) => {
+        activeJobId.current = job.job_id;
+        store().setGeometryJobId(job.job_id);
+        if (alive) {
+          setProgress(job.progress);
+          setEngine(`${job.provider} (${job.provider_kind})`);
+          setStageDetail(job.stage_detail || '');
+        }
+      };
+
       try {
         setStage('building');
-        setError(null);
+        setErrorInfo(null);
         setProgress(0);
         setEngine(null);
         setStageDetail('');
         activeJobId.current = savedJobId || null;
-        setGeneratedModel(undefined, undefined);
-        setGeneratedExport(undefined, undefined);
-        setReconstructionDetails(undefined, undefined, undefined);
-        setJobResultLinks(undefined, undefined);
-        const onProgress = (job: Parameters<typeof resumeGeometryJob>[1] extends ((value: infer J) => void) | undefined ? J : never) => {
-          activeJobId.current = job.job_id;
-          setGeometryJobId(job.job_id);
-          if (alive) {
-            setProgress(job.progress);
-            setEngine(`${job.provider} (${job.provider_kind})`);
-            setStageDetail(job.stage_detail || '');
-          }
-        };
-        const recovery = reconstructionRecovery({ jobId: savedJobId, idempotencyKey: savedKey, serverJobAccepted: !!savedJobId });
-        let result;
-        if (recovery.action === 'resume-job') {
-          result = await resumeGeometryJob(recovery.jobId, onProgress);
-        } else if (recovery.action === 'resume-accepted') {
-          const accepted = await findGeometryJobByKey(recovery.idempotencyKey);
-          if (!accepted) throw new Error('The accepted job could not be found. Keep this request and retry status lookup.');
-          result = await resumeGeometryJob(accepted.job_id, onProgress);
-        } else {
-          const idempotencyKey = recovery.action === 'submit-same-key' ? recovery.idempotencyKey : newIdempotencyKey();
-          setGeometryIdempotencyKey(idempotencyKey);
-          result = await generateGeometryFromImage({
-              imageUri: savedImageUri,
-              label: targetLabel || 'Object',
-              confidence: 0.7,
-              qualityMode: activeQualityMode,
-              idempotencyKey,
-              onProgress,
-            });
-        }
-        if (!alive) return;
 
-        setGeneratedModel(result.model_url, result.model_name);
-        setGeneratedExport(result.stl_download_url, result.provider_kind);
-        const warnings = result.reconstruction_quality ? [...result.reconstruction_quality.warnings, result.reconstruction_quality.limitation] : [];
-        setReconstructionDetails(result.quality_mode, result.preprocessing, result.hidden_surface_uncertainty, warnings);
-        initializeModelHistory({ ...revisionFromResult(result), summary: 'Original reconstructed model' });
-        setProject(result.project_id, targetLabel || 'Object');
-        setGeometryJobId(undefined);
-        setGeometryIdempotencyKey(undefined);
-        setJobResultLinks(result.model_url, result.download_url);
-        setModelName(result.model_name);
-        setEngine(`${result.engine} (${result.provider_kind})`);
-        setStage('ready');
-      } catch (err: any) {
-        if (!alive) return;
-        if (err instanceof GeometryJobFailed) {
-          const uncertain = requiresPaidRetryConfirmation(err.code, err.providerKind);
-          setUncertainOutcome(uncertain);
-          if (!uncertain) {
-            setGeometryJobId(undefined);
-            setGeometryIdempotencyKey(undefined);
+        let result: GeometryResponse;
+        if (plan.action === 'resume-job') {
+          result = await resumeGeometryJob(plan.jobId, onProgress);
+        } else if (plan.action === 'lookup-key') {
+          const accepted = await findGeometryJobByKey(plan.idempotencyKey);
+          if (accepted) {
+            store().setGeometryJobId(accepted.job_id);
+            result = await resumeGeometryJob(accepted.job_id, onProgress);
+          } else if (plan.fallback === 'submit-same-key' && savedImageUri) {
+            // The user explicitly started this submission and it never reached the
+            // backend; re-sending the SAME idempotency key is deduplicated server-side.
+            result = await submit(savedImageUri, plan.idempotencyKey, onProgress);
+          } else {
+            state.setGeometryIdempotencyKey(undefined);
+            setIdleReason(savedImageUri ? 'needs-user-action' : 'no-image');
+            setStage('idle');
+            return;
           }
+        } else {
+          // submit-new: the only path that creates a brand-new paid prediction,
+          // reachable exclusively through an explicit user action.
+          if (!savedImageUri) {
+            setIdleReason('no-image');
+            setStage('idle');
+            return;
+          }
+          store().setReconstructionIntent(undefined);
+          const key = newIdempotencyKey();
+          store().setGeometryIdempotencyKey(key);
+          store().setGeneratedModel(undefined, undefined);
+          store().setGeneratedExport(undefined, undefined);
+          store().setReconstructionDetails(undefined, undefined, undefined);
+          store().setJobResultLinks(undefined, undefined);
+          result = await submit(savedImageUri, key, onProgress);
         }
-        setGeneratedModel(undefined, undefined);
-        setGeneratedExport(undefined, undefined);
-        setReconstructionDetails(undefined, undefined, undefined);
-        setJobResultLinks(undefined, undefined);
-        const message = err?.message || '3D generation failed. Check your connection and try again.';
-        setError(activeJobId.current && !message.includes(activeJobId.current) ? `Generation failed — Job DF-${activeJobId.current}: ${message}` : message);
-        setStage('error');
+        applyResult(result);
+      } catch (err: any) {
+        failWith(err);
       }
     }
 
-    run();
+    function submit(uri: string, idempotencyKey: string, onProgress: (job: any) => void) {
+      const state = store();
+      return generateGeometryFromImage({
+        imageUri: uri,
+        label: state.targetLabel || 'Object',
+        confidence: 0.7,
+        qualityMode: activeQualityMode.current,
+        idempotencyKey,
+        onProgress,
+      });
+    }
 
+    run();
     return () => {
       alive = false;
     };
-  }, [attempt, imageUri, targetLabel, activeQualityMode, hasHydrated, authToken, setGeneratedModel, setGeneratedExport, setReconstructionDetails, initializeModelHistory, setJobResultLinks, setProject, setGeometryJobId, setGeometryIdempotencyKey]);
+  }, [attempt, storeReady]);
 
-  if (!imageUri && !geometryJobId) {
-    return (
-      <View style={styles.center}>
-        <Text>No image found.</Text>
-      </View>
-    );
-  }
+  const startNewGeneration = () => {
+    useSnapStore.getState().setReconstructionIntent('new');
+    setUncertainOutcome(false);
+    setAttempt((value) => value + 1);
+  };
 
   const retryGeneration = () => {
+    const state = useSnapStore.getState();
     if (!uncertainOutcome) {
-      setAttempt((value) => value + 1);
+      if (state.geometryJobId || state.geometryIdempotencyKey) {
+        setAttempt((value) => value + 1);
+      } else {
+        startNewGeneration();
+      }
       return;
     }
     const startNewAttempt = () => {
       setUncertainOutcome(false);
-      setGeometryJobId(undefined);
-      setGeometryIdempotencyKey(undefined);
-      void AsyncStorage.removeItem('dragonfly.pending-reconstruction');
+      state.setGeometryJobId(undefined);
+      state.setGeometryIdempotencyKey(undefined);
+      state.setReconstructionIntent('new');
+      void AsyncStorage.removeItem(PENDING_KEY);
       setAttempt((value) => value + 1);
     };
     const title = 'Provider outcome is uncertain';
@@ -190,10 +251,25 @@ export default function ReconstructScreen() {
     ]);
   };
 
+  const openSavedModel = async () => {
+    const state = useSnapStore.getState();
+    if (state.projectId && state.authToken) {
+      try {
+        const res = await getProject(state.authToken, state.projectId);
+        state.loadProject(res.project);
+      } catch {
+        // Fall through: the viewer shows its own recovery actions.
+      }
+    }
+    router.push('/snap/viewer');
+  };
+
+  const hasSavedModel = !!(projectId || generatedModelUrl);
+
   return (
     <ScrollView contentContainerStyle={styles.container}>
       <Text style={styles.title}>Generating 3D</Text>
-      {imageUri ? <Image source={{ uri: imageUri }} style={styles.image} /> : <Text style={styles.note}>Reconnecting to the existing reconstruction job...</Text>}
+      {imageUri ? <Image source={{ uri: imageUri }} style={styles.image} /> : stage === 'building' ? <Text style={styles.note}>Reconnecting to the existing reconstruction job...</Text> : null}
       <Text style={styles.objectLabel}>Object: {targetLabel || 'Unknown object'}</Text>
 
       <Pressable style={styles.advancedToggle} onPress={() => setShowAdvanced((value) => !value)}>
@@ -208,32 +284,72 @@ export default function ReconstructScreen() {
               </Pressable>
             ))}
           </View>
-          {stage !== 'building' ? (
-            <Pressable style={styles.qualityRegenerate} onPress={() => { setActiveQualityMode(qualityMode); setAttempt((value) => value + 1); }}>
-              <Text style={styles.qualityRegenerateText}>Regenerate at this quality</Text>
+          {stage !== 'building' && imageUri ? (
+            <Pressable style={styles.qualityRegenerate} onPress={() => { activeQualityMode.current = qualityMode; startNewGeneration(); }}>
+              <Text style={styles.qualityRegenerateText}>Regenerate at this quality (new AI run)</Text>
             </Pressable>
           ) : null}
         </>
       ) : null}
 
-      {stage === 'building' ? (
+      {stage === 'initializing' ? (
+        <ActivityIndicator size="large" />
+      ) : stage === 'building' ? (
         <>
           <ActivityIndicator size="large" />
           <Text style={styles.status}>{engine ? `Generating with ${engine}: ${progress}%` : 'Preparing photo...'}</Text>
           {stageDetail ? <Text style={styles.note}>{stageDetail}</Text> : null}
           <Text style={styles.note}>This can take a moment. The model actions appear only after the backend returns a valid URL.</Text>
         </>
+      ) : stage === 'idle' ? (
+        <>
+          <View style={styles.readyCard}>
+            <Text style={styles.readyTitle}>{idleReason === 'no-image' ? 'No Photo Available' : 'Ready to Generate'}</Text>
+            <Text style={styles.readyText}>
+              {idleReason === 'no-image'
+                ? 'There is no photo to reconstruct in this session. Start a new scan, or open a previously saved model.'
+                : 'Generation starts only when you tap the button below. Reopening this screen never restarts it automatically.'}
+            </Text>
+          </View>
+          <View style={styles.actions}>
+            {idleReason !== 'no-image' ? (
+              <Pressable style={styles.primaryButton} onPress={startNewGeneration}>
+                <Text style={styles.buttonText}>Generate 3D Model</Text>
+              </Pressable>
+            ) : null}
+            {hasSavedModel ? (
+              <Pressable style={styles.secondaryButton} onPress={() => void openSavedModel()}>
+                <Text style={styles.buttonText}>Open Saved Model</Text>
+              </Pressable>
+            ) : null}
+            <Pressable style={styles.darkButton} onPress={() => router.push('/snap/camera')}>
+              <Text style={styles.buttonText}>{idleReason === 'no-image' ? 'Start New Scan' : 'Retake Photo'}</Text>
+            </Pressable>
+          </View>
+        </>
       ) : stage === 'error' ? (
         <>
           <View style={styles.errorCard}>
-            <Text style={styles.readyTitle}>Generation Failed</Text>
-            <Text style={styles.readyText}>The backend did not return a usable model.</Text>
-            {error ? <Text style={styles.warning}>{error}</Text> : null}
+            <Text style={styles.readyTitle}>{errorInfo?.title || 'Generation Failed'}</Text>
+            <Text style={styles.readyText}>{errorInfo?.message || 'The backend did not return a usable model.'}</Text>
+            {activeJobId.current ? <Text style={styles.readySubtext}>Job DF-{activeJobId.current}</Text> : null}
           </View>
           <View style={styles.actions}>
-            <Pressable style={styles.primaryButton} onPress={retryGeneration}>
-              <Text style={styles.buttonText}>{uncertainOutcome ? 'Start a new AI attempt' : 'Try Again'}</Text>
-            </Pressable>
+            {errorInfo?.recovery === 'open-saved-model' && hasSavedModel ? (
+              <Pressable style={styles.primaryButton} onPress={() => void openSavedModel()}>
+                <Text style={styles.buttonText}>Open Saved Model</Text>
+              </Pressable>
+            ) : null}
+            {errorInfo?.recovery === 'sign-in' ? (
+              <Pressable style={styles.primaryButton} onPress={() => router.push('/account')}>
+                <Text style={styles.buttonText}>Sign In</Text>
+              </Pressable>
+            ) : null}
+            {errorInfo?.recovery !== 'open-saved-model' || uncertainOutcome ? (
+              <Pressable style={uncertainOutcome || errorInfo?.recovery === 'retry' ? styles.primaryButton : styles.secondaryButton} onPress={retryGeneration}>
+                <Text style={styles.buttonText}>{uncertainOutcome ? 'Start a new AI attempt' : 'Try Again'}</Text>
+              </Pressable>
+            ) : null}
             <Pressable style={styles.darkButton} onPress={() => router.push('/snap/camera')}>
               <Text style={styles.buttonText}>Retake Photo</Text>
             </Pressable>
