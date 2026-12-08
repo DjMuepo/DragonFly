@@ -34,7 +34,20 @@ services:
     envVars:
       - key: EXPO_PUBLIC_GEOMETRY_API_BASE
         value: https://eye-geometry-backend.onrender.com
+    # SPA fallback for the Expo Router single-output export (dist/index.html only).
+    # Render serves files that exist at the requested path directly and only applies
+    # this rewrite when no file exists, so /_expo/* bundles and /assets/* are never
+    # rewritten. If the service was created manually (not from this blueprint), the
+    # identical rule must exist in the Render Dashboard:
+    #   Source: /*   Destination: /index.html   Action: Rewrite
     routes:
       - type: rewrite
         source: /*
         destination: /index.html
+    # Exported bundles under /_expo/ are content-hashed, so they can be cached
+    # forever. index.html keeps Render's default max-age=0 revalidation so a
+    # redeploy is picked up immediately and stale HTML never pins a purged bundle.
+    headers:
+      - path: /_expo/*
+        name: Cache-Control
+        value: public, max-age=31536000, immutable

@@ -43,8 +43,9 @@ function baseUrl(): string {
   return configured.replace(/\/$/, '');
 }
 
-const API_BASE = baseUrl();
-
+// Note: baseUrl() is resolved per request, never at module scope. A module-level
+// call would throw during bundle startup when the env var is missing at build
+// time and blank the entire app instead of surfacing a per-request error.
 
 export function geometryBaseUrl(): string {
   const explicit = process.env.EXPO_PUBLIC_GEOMETRY_API_BASE || process.env.EXPO_PUBLIC_API_BASE;
@@ -220,7 +221,7 @@ export type StructuralReport = {
 };
 
 export async function structuralAnalyze(params: any): Promise<StructuralReport> {
-  const res = await fetch(`${API_BASE}/v1/structural/analyze`, {
+  const res = await fetch(`${baseUrl()}/v1/structural/analyze`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ params }),
@@ -230,7 +231,7 @@ export async function structuralAnalyze(params: any): Promise<StructuralReport> 
 }
 
 export async function structuralStrengthen(params: any): Promise<{params:any; report: StructuralReport}> {
-  const res = await fetch(`${API_BASE}/v1/structural/strengthen`, {
+  const res = await fetch(`${baseUrl()}/v1/structural/strengthen`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ params }),
@@ -242,7 +243,7 @@ export async function structuralStrengthen(params: any): Promise<{params:any; re
 
 export async function logEvent(e: {event: string; session_id?: string; user_id?: string; job_id?: string; model_id?: string; payload?: any;}): Promise<void> {
   try {
-    await fetch(`${API_BASE}/v1/events/log`, {
+    await fetch(`${baseUrl()}/v1/events/log`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(e),
@@ -261,7 +262,7 @@ export async function uploadReviewPhoto(uri: string): Promise<{filename: string}
     type: 'image/jpeg',
   } as any);
 
-  const res = await fetch(`${API_BASE}/v1/review/photo`, {
+  const res = await fetch(`${baseUrl()}/v1/review/photo`, {
     method: 'POST',
     body: form,
   });
@@ -272,7 +273,7 @@ export async function uploadReviewPhoto(uri: string): Promise<{filename: string}
 
 
 export async function simulateBasic(params: any, force: number, mode: 'custom'|'drop'|'side_load'|'twist' = 'custom'): Promise<{deflection_score:number; risk:string; force:number; mode:string; load_type?:string; force_vector?:any}> {
-  const res = await fetch(`${API_BASE}/v1/simulate/basic`, {
+  const res = await fetch(`${baseUrl()}/v1/simulate/basic`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ params, force, mode }),
@@ -319,7 +320,7 @@ async function fileToForm(uri: string): Promise<FormData> {
 
 export async function classifyPhoto(uri: string): Promise<VisionClassifyResponse> {
   const form = await fileToForm(uri);
-  const res = await fetch(`${API_BASE}/v1/vision/classify`, {
+  const res = await fetch(`${baseUrl()}/v1/vision/classify`, {
     method: 'POST',
     body: form,
   });
@@ -329,7 +330,7 @@ export async function classifyPhoto(uri: string): Promise<VisionClassifyResponse
 
 export async function segmentPhoto(uri: string): Promise<VisionSegmentResponse> {
   const form = await fileToForm(uri);
-  const res = await fetch(`${API_BASE}/v1/vision/segment`, {
+  const res = await fetch(`${baseUrl()}/v1/vision/segment`, {
     method: 'POST',
     body: form,
   });
@@ -339,7 +340,7 @@ export async function segmentPhoto(uri: string): Promise<VisionSegmentResponse> 
 
 export async function retrievePhoto(uri: string, limit: number = 8): Promise<any> {
   const form = await fileToForm(uri);
-  const res = await fetch(`${API_BASE}/v1/vision/retrieve?limit=${limit}`, {
+  const res = await fetch(`${baseUrl()}/v1/vision/retrieve?limit=${limit}`, {
     method: 'POST',
     body: form,
   });
@@ -349,7 +350,7 @@ export async function retrievePhoto(uri: string, limit: number = 8): Promise<any
 
 export async function draftPhoto(uri: string): Promise<VisionDraftResponse> {
   const form = await fileToForm(uri);
-  const res = await fetch(`${API_BASE}/v1/vision/draft`, {
+  const res = await fetch(`${baseUrl()}/v1/vision/draft`, {
     method: 'POST',
     body: form,
   });
@@ -375,7 +376,7 @@ export type VisionPreviewResponse = {
 
 export async function previewPhoto(uri: string): Promise<VisionPreviewResponse> {
   const form = await fileToForm(uri);
-  const res = await fetch(`${API_BASE}/v1/vision/preview`, {
+  const res = await fetch(`${baseUrl()}/v1/vision/preview`, {
     method: 'POST',
     body: form,
   });
@@ -406,7 +407,7 @@ export type VisionGeometryPreviewResponse = {
 
 export async function geometryPreviewPhoto(uri: string): Promise<VisionGeometryPreviewResponse> {
   const form = await fileToForm(uri);
-  const res = await fetch(`${API_BASE}/v1/vision/geometry_preview`, {
+  const res = await fetch(`${baseUrl()}/v1/vision/geometry_preview`, {
     method: 'POST',
     body: form,
   });
@@ -433,7 +434,7 @@ export type VisionReconstructResponse = {
 
 export async function reconstructPhoto(uri: string): Promise<VisionReconstructResponse> {
   const form = await fileToForm(uri);
-  const res = await fetch(`${API_BASE}/v1/vision/reconstruct`, {
+  const res = await fetch(`${baseUrl()}/v1/vision/reconstruct`, {
     method: 'POST',
     body: form,
   });
@@ -456,21 +457,21 @@ async function filesToForm(uris: string[]): Promise<FormData> {
 
 export async function classifyPhotoSet(uris: string[]): Promise<any> {
   const form = await filesToForm(uris);
-  const res = await fetch(`${API_BASE}/v1/vision/classify_multi`, { method: 'POST', body: form });
+  const res = await fetch(`${baseUrl()}/v1/vision/classify_multi`, { method: 'POST', body: form });
   if (!res.ok) throw new Error(`vision classify multi failed ${res.status}`);
   return await res.json();
 }
 
 export async function retrievePhotoSet(uris: string[], limit: number = 8): Promise<any> {
   const form = await filesToForm(uris);
-  const res = await fetch(`${API_BASE}/v1/vision/retrieve_multi?limit=${limit}`, { method: 'POST', body: form });
+  const res = await fetch(`${baseUrl()}/v1/vision/retrieve_multi?limit=${limit}`, { method: 'POST', body: form });
   if (!res.ok) throw new Error(`vision retrieve multi failed ${res.status}`);
   return await res.json();
 }
 
 export async function reconstructPhotoSet(uris: string[]): Promise<any> {
   const form = await filesToForm(uris);
-  const res = await fetch(`${API_BASE}/v1/vision/reconstruct_multi`, { method: 'POST', body: form });
+  const res = await fetch(`${baseUrl()}/v1/vision/reconstruct_multi`, { method: 'POST', body: form });
   if (!res.ok) throw new Error(`vision reconstruct multi failed ${res.status}`);
   return await res.json();
 }
@@ -491,7 +492,7 @@ export type VisionExportStlResponse = {
 };
 
 export async function exportDraftStl(parametricDraft: any): Promise<VisionExportStlResponse> {
-  const res = await fetch(`${API_BASE}/v1/vision/export_stl`, {
+  const res = await fetch(`${baseUrl()}/v1/vision/export_stl`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ parametric_draft: parametricDraft }),
@@ -502,7 +503,7 @@ export async function exportDraftStl(parametricDraft: any): Promise<VisionExport
     ...result,
     download_url: /^https?:\/\//i.test(result.download_url)
       ? result.download_url
-      : `${API_BASE}${result.download_url.startsWith('/') ? result.download_url : `/${result.download_url}`}`,
+      : `${baseUrl()}${result.download_url.startsWith('/') ? result.download_url : `/${result.download_url}`}`,
   };
 }
 
@@ -519,7 +520,7 @@ export type VisionPrintabilityResponse = {
 };
 
 export async function analyzePrintability(parametricDraft: any): Promise<VisionPrintabilityResponse> {
-  const res = await fetch(`${API_BASE}/v1/vision/printability`, {
+  const res = await fetch(`${baseUrl()}/v1/vision/printability`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ parametric_draft: parametricDraft }),
@@ -543,7 +544,7 @@ export type NearbyPrinter = {
 };
 
 export async function findNearbyPrinters(lat: number, lon: number, material?: string): Promise<{printers: NearbyPrinter[]}> {
-  const res = await fetch(`${API_BASE}/v1/printers/nearby`, {
+  const res = await fetch(`${baseUrl()}/v1/printers/nearby`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ lat, lon, material }),
@@ -553,7 +554,7 @@ export async function findNearbyPrinters(lat: number, lon: number, material?: st
 }
 
 export async function submitPrinterJob(payload: any): Promise<any> {
-  const res = await fetch(`${API_BASE}/v1/printers/submit`, {
+  const res = await fetch(`${baseUrl()}/v1/printers/submit`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -581,19 +582,19 @@ export type SharedDesign = {
 };
 
 export async function listDesigns(): Promise<{designs: SharedDesign[]}> {
-  const res = await fetch(`${API_BASE}/v1/designs`);
+  const res = await fetch(`${baseUrl()}/v1/designs`);
   if (!res.ok) throw new Error(`design list failed ${res.status}`);
   return await res.json();
 }
 
 export async function getDesign(slug: string): Promise<{ok:boolean; design?: SharedDesign; error?: string}> {
-  const res = await fetch(`${API_BASE}/v1/designs/${slug}`);
+  const res = await fetch(`${baseUrl()}/v1/designs/${slug}`);
   if (!res.ok) throw new Error(`design get failed ${res.status}`);
   return await res.json();
 }
 
 export async function publishDesign(payload: any): Promise<{ok:boolean; design: SharedDesign; share_url: string; app_deep_link: string}> {
-  const res = await fetch(`${API_BASE}/v1/designs/publish`, {
+  const res = await fetch(`${baseUrl()}/v1/designs/publish`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -604,14 +605,14 @@ export async function publishDesign(payload: any): Promise<{ok:boolean; design: 
 
 
 export async function likeDesign(slug: string) {
-  const res = await fetch(`${API_BASE}/v1/designs/${slug}/like`, { method: 'POST' });
+  const res = await fetch(`${baseUrl()}/v1/designs/${slug}/like`, { method: 'POST' });
   if (!res.ok) throw new Error(`like design failed ${res.status}`);
   return await res.json();
 }
 
 
 export async function pushTrainingEvent(payload: any) {
-  const res = await fetch(`${API_BASE}/v1/training/event`, {
+  const res = await fetch(`${baseUrl()}/v1/training/event`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -621,7 +622,7 @@ export async function pushTrainingEvent(payload: any) {
 }
 
 export async function aggregateTraining(limit: number = 5000) {
-  const res = await fetch(`${API_BASE}/v1/training/aggregate`, {
+  const res = await fetch(`${baseUrl()}/v1/training/aggregate`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ limit }),
@@ -631,13 +632,13 @@ export async function aggregateTraining(limit: number = 5000) {
 }
 
 export async function getTrainingFeatures() {
-  const res = await fetch(`${API_BASE}/v1/training/features`);
+  const res = await fetch(`${baseUrl()}/v1/training/features`);
   if (!res.ok) throw new Error(`training features failed ${res.status}`);
   return await res.json();
 }
 
 export async function adaptDraftWithLearnedFeatures(parametricDraft: any) {
-  const res = await fetch(`${API_BASE}/v1/training/adapt`, {
+  const res = await fetch(`${baseUrl()}/v1/training/adapt`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ parametric_draft: parametricDraft }),
@@ -648,7 +649,7 @@ export async function adaptDraftWithLearnedFeatures(parametricDraft: any) {
 
 
 export async function applyLearnedDefaults(parametricDraft: any) {
-  const res = await fetch(`${API_BASE}/v1/vision/apply_learned_defaults`, {
+  const res = await fetch(`${baseUrl()}/v1/vision/apply_learned_defaults`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ parametric_draft: parametricDraft }),
@@ -659,14 +660,14 @@ export async function applyLearnedDefaults(parametricDraft: any) {
 
 
 export async function hostDesignPreview(slug: string) {
-  const res = await fetch(`${API_BASE}/v1/designs/${slug}/host-preview`, { method: 'POST' });
+  const res = await fetch(`${baseUrl()}/v1/designs/${slug}/host-preview`, { method: 'POST' });
   if (!res.ok) throw new Error(`host preview failed ${res.status}`);
   return await res.json();
 }
 
 
 export async function enqueueBackgroundJob(kind: string, payload: any = {}) {
-  const res = await fetch(`${API_BASE}/v1/jobs`, {
+  const res = await fetch(`${baseUrl()}/v1/jobs`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ kind, payload }),
@@ -676,13 +677,13 @@ export async function enqueueBackgroundJob(kind: string, payload: any = {}) {
 }
 
 export async function listBackgroundJobs(limit: number = 100) {
-  const res = await fetch(`${API_BASE}/v1/jobs?limit=${limit}`);
+  const res = await fetch(`${baseUrl()}/v1/jobs?limit=${limit}`);
   if (!res.ok) throw new Error(`list jobs failed ${res.status}`);
   return await res.json();
 }
 
 export async function updateBackgroundJob(jobId: string, payload: {status?: string; result?: any}) {
-  const res = await fetch(`${API_BASE}/v1/jobs/${jobId}/status`, {
+  const res = await fetch(`${baseUrl()}/v1/jobs/${jobId}/status`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -692,13 +693,13 @@ export async function updateBackgroundJob(jobId: string, payload: {status?: stri
 }
 
 export async function listPrinterNodes() {
-  const res = await fetch(`${API_BASE}/v1/printers/nodes`);
+  const res = await fetch(`${baseUrl()}/v1/printers/nodes`);
   if (!res.ok) throw new Error(`printer nodes failed ${res.status}`);
   return await res.json();
 }
 
 export async function updatePrinterNodeStatus(nodeId: string, payload: {is_online?: boolean; queue_depth?: number; materials?: string[]}) {
-  const res = await fetch(`${API_BASE}/v1/printers/nodes/${nodeId}/status`, {
+  const res = await fetch(`${baseUrl()}/v1/printers/nodes/${nodeId}/status`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -709,7 +710,7 @@ export async function updatePrinterNodeStatus(nodeId: string, payload: {is_onlin
 
 
 export async function runJobsOnce(limit: number = 25) {
-  const res = await fetch(`${API_BASE}/v1/jobs/run-once`, {
+  const res = await fetch(`${baseUrl()}/v1/jobs/run-once`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ limit }),
@@ -719,26 +720,26 @@ export async function runJobsOnce(limit: number = 25) {
 }
 
 export async function getPostgresHealth() {
-  const res = await fetch(`${API_BASE}/v1/db/postgres-health`);
+  const res = await fetch(`${baseUrl()}/v1/db/postgres-health`);
   if (!res.ok) throw new Error(`postgres health failed ${res.status}`);
   return await res.json();
 }
 
 
 export async function listChallenges() {
-  const res = await fetch(`${API_BASE}/v1/challenges`);
+  const res = await fetch(`${baseUrl()}/v1/challenges`);
   if (!res.ok) throw new Error(`list challenges failed ${res.status}`);
   return await res.json();
 }
 
 export async function getChallenge(challengeId: string) {
-  const res = await fetch(`${API_BASE}/v1/challenges/${challengeId}`);
+  const res = await fetch(`${baseUrl()}/v1/challenges/${challengeId}`);
   if (!res.ok) throw new Error(`get challenge failed ${res.status}`);
   return await res.json();
 }
 
 export async function submitChallengeEntry(challengeId: string, payload: any) {
-  const res = await fetch(`${API_BASE}/v1/challenges/${challengeId}/submit`, {
+  const res = await fetch(`${baseUrl()}/v1/challenges/${challengeId}/submit`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -749,7 +750,7 @@ export async function submitChallengeEntry(challengeId: string, payload: any) {
 
 
 export async function runLiveDetection(payload: {label?: string; confidence?: number; is_paid?: boolean; stable_frames?: number}) {
-  const res = await fetch(`${API_BASE}/v1/vision/live-detect`, {
+  const res = await fetch(`${baseUrl()}/v1/vision/live-detect`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -760,7 +761,7 @@ export async function runLiveDetection(payload: {label?: string; confidence?: nu
 
 
 export async function generateFixObjectPlan(payload: {label?: string; confidence?: number; user_notes?: string}) {
-  const res = await fetch(`${API_BASE}/v1/fix-object/plan`, {
+  const res = await fetch(`${baseUrl()}/v1/fix-object/plan`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -771,7 +772,7 @@ export async function generateFixObjectPlan(payload: {label?: string; confidence
 
 
 export async function routeCameraAction(payload: {label?: string; confidence?: number; is_paid?: boolean; stable_frames?: number; user_notes?: string}) {
-  const res = await fetch(`${API_BASE}/v1/camera/route`, {
+  const res = await fetch(`${baseUrl()}/v1/camera/route`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -782,7 +783,7 @@ export async function routeCameraAction(payload: {label?: string; confidence?: n
 
 
 export async function getDiscoveryRadar(payload: {lat?: number; lon?: number; is_paid?: boolean}) {
-  const res = await fetch(`${API_BASE}/v1/radar/discovery`, {
+  const res = await fetch(`${baseUrl()}/v1/radar/discovery`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -793,7 +794,7 @@ export async function getDiscoveryRadar(payload: {lat?: number; lon?: number; is
 
 
 export async function generateArPlacementPlan(payload: {design_title?: string; family?: string; surface?: string; width_mm?: number; height_mm?: number; depth_mm?: number}) {
-  const res = await fetch(`${API_BASE}/v1/ar/placement-plan`, {
+  const res = await fetch(`${baseUrl()}/v1/ar/placement-plan`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -804,70 +805,70 @@ export async function generateArPlacementPlan(payload: {design_title?: string; f
 
 
 export async function createObjectDnaRecord(payload: any) {
-  const res = await fetch(`${API_BASE}/v1/object-dna`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
+  const res = await fetch(`${baseUrl()}/v1/object-dna`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
   if (!res.ok) throw new Error(`create object dna failed ${res.status}`);
   return await res.json();
 }
 export async function listObjectDnaRecords(limit: number = 100) {
-  const res = await fetch(`${API_BASE}/v1/object-dna?limit=${limit}`);
+  const res = await fetch(`${baseUrl()}/v1/object-dna?limit=${limit}`);
   if (!res.ok) throw new Error(`list object dna failed ${res.status}`);
   return await res.json();
 }
 export async function getObjectDnaRecord(recordId: string) {
-  const res = await fetch(`${API_BASE}/v1/object-dna/${recordId}`);
+  const res = await fetch(`${baseUrl()}/v1/object-dna/${recordId}`);
   if (!res.ok) throw new Error(`get object dna failed ${res.status}`);
   return await res.json();
 }
 export async function updateObjectDnaRecord(recordId: string, payload: any) {
-  const res = await fetch(`${API_BASE}/v1/object-dna/${recordId}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
+  const res = await fetch(`${baseUrl()}/v1/object-dna/${recordId}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
   if (!res.ok) throw new Error(`update object dna failed ${res.status}`);
   return await res.json();
 }
 
 
-export async function createObjectDnaFromScan(payload: any) { const res = await fetch(`${API_BASE}/v1/object-dna/flows/scan`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) }); if (!res.ok) throw new Error(`object dna scan flow failed ${res.status}`); return await res.json(); }
-export async function createObjectDnaFromFix(payload: any) { const res = await fetch(`${API_BASE}/v1/object-dna/flows/fix`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) }); if (!res.ok) throw new Error(`object dna fix flow failed ${res.status}`); return await res.json(); }
-export async function createObjectDnaFromAr(payload: any) { const res = await fetch(`${API_BASE}/v1/object-dna/flows/ar`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) }); if (!res.ok) throw new Error(`object dna ar flow failed ${res.status}`); return await res.json(); }
-export async function writeObjectDnaPrintOutcome(payload: any) { const res = await fetch(`${API_BASE}/v1/object-dna/flows/print`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) }); if (!res.ok) throw new Error(`object dna print flow failed ${res.status}`); return await res.json(); }
-export async function appendObjectDnaEdit(payload: any) { const res = await fetch(`${API_BASE}/v1/object-dna/flows/edit`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) }); if (!res.ok) throw new Error(`object dna edit flow failed ${res.status}`); return await res.json(); }
+export async function createObjectDnaFromScan(payload: any) { const res = await fetch(`${baseUrl()}/v1/object-dna/flows/scan`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) }); if (!res.ok) throw new Error(`object dna scan flow failed ${res.status}`); return await res.json(); }
+export async function createObjectDnaFromFix(payload: any) { const res = await fetch(`${baseUrl()}/v1/object-dna/flows/fix`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) }); if (!res.ok) throw new Error(`object dna fix flow failed ${res.status}`); return await res.json(); }
+export async function createObjectDnaFromAr(payload: any) { const res = await fetch(`${baseUrl()}/v1/object-dna/flows/ar`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) }); if (!res.ok) throw new Error(`object dna ar flow failed ${res.status}`); return await res.json(); }
+export async function writeObjectDnaPrintOutcome(payload: any) { const res = await fetch(`${baseUrl()}/v1/object-dna/flows/print`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) }); if (!res.ok) throw new Error(`object dna print flow failed ${res.status}`); return await res.json(); }
+export async function appendObjectDnaEdit(payload: any) { const res = await fetch(`${baseUrl()}/v1/object-dna/flows/edit`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) }); if (!res.ok) throw new Error(`object dna edit flow failed ${res.status}`); return await res.json(); }
 
 
 export async function getAiLearningSummary(limit: number = 500) {
-  const res = await fetch(`${API_BASE}/v1/ai/learning-summary?limit=${limit}`);
+  const res = await fetch(`${baseUrl()}/v1/ai/learning-summary?limit=${limit}`);
   if (!res.ok) throw new Error(`ai learning summary failed ${res.status}`);
   return await res.json();
 }
 
 
 export async function acceptScanFlow(payload: any) {
-  const res = await fetch(`${API_BASE}/v1/flows/scan/accept`, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(payload) });
+  const res = await fetch(`${baseUrl()}/v1/flows/scan/accept`, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(payload) });
   if (!res.ok) throw new Error(`scan accept failed ${res.status}`);
   return await res.json();
 }
 export async function acceptFixFlow(payload: any) {
-  const res = await fetch(`${API_BASE}/v1/flows/fix/accept`, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(payload) });
+  const res = await fetch(`${baseUrl()}/v1/flows/fix/accept`, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(payload) });
   if (!res.ok) throw new Error(`fix accept failed ${res.status}`);
   return await res.json();
 }
 export async function confirmArFlow(payload: any) {
-  const res = await fetch(`${API_BASE}/v1/flows/ar/confirm`, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(payload) });
+  const res = await fetch(`${baseUrl()}/v1/flows/ar/confirm`, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(payload) });
   if (!res.ok) throw new Error(`ar confirm failed ${res.status}`);
   return await res.json();
 }
 export async function completePrintFlow(payload: any) {
-  const res = await fetch(`${API_BASE}/v1/flows/print/complete`, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(payload) });
+  const res = await fetch(`${baseUrl()}/v1/flows/print/complete`, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(payload) });
   if (!res.ok) throw new Error(`print complete failed ${res.status}`);
   return await res.json();
 }
 export async function appendEditFlow(payload: any) {
-  const res = await fetch(`${API_BASE}/v1/flows/edit/append`, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(payload) });
+  const res = await fetch(`${baseUrl()}/v1/flows/edit/append`, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(payload) });
   if (!res.ok) throw new Error(`edit append failed ${res.status}`);
   return await res.json();
 }
 
 
 export async function checkAutoSaveSubscription(payload: {is_paid?: boolean}) {
-  const res = await fetch(`${API_BASE}/v1/subscription/auto-save-check`, {
+  const res = await fetch(`${baseUrl()}/v1/subscription/auto-save-check`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -878,13 +879,13 @@ export async function checkAutoSaveSubscription(payload: {is_paid?: boolean}) {
 
 
 export async function getAdminFeatures() {
-  const res = await fetch(`${API_BASE}/v1/admin/features`);
+  const res = await fetch(`${baseUrl()}/v1/admin/features`);
   if (!res.ok) throw new Error(`get admin features failed ${res.status}`);
   return await res.json();
 }
 
 export async function checkFeatureAccess(payload: any) {
-  const res = await fetch(`${API_BASE}/v1/admin/features/check`, {
+  const res = await fetch(`${baseUrl()}/v1/admin/features/check`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -894,7 +895,7 @@ export async function checkFeatureAccess(payload: any) {
 }
 
 export async function updateAdminFeature(payload: any) {
-  const res = await fetch(`${API_BASE}/v1/admin/features/update`, {
+  const res = await fetch(`${baseUrl()}/v1/admin/features/update`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -904,7 +905,7 @@ export async function updateAdminFeature(payload: any) {
 }
 
 export async function setAdminFeatureOverride(payload: any) {
-  const res = await fetch(`${API_BASE}/v1/admin/features/override`, {
+  const res = await fetch(`${baseUrl()}/v1/admin/features/override`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -914,14 +915,14 @@ export async function setAdminFeatureOverride(payload: any) {
 }
 
 export async function getAdminFeatureAudit(limit: number = 100) {
-  const res = await fetch(`${API_BASE}/v1/admin/features/audit?limit=${limit}`);
+  const res = await fetch(`${baseUrl()}/v1/admin/features/audit?limit=${limit}`);
   if (!res.ok) throw new Error(`feature audit failed ${res.status}`);
   return await res.json();
 }
 
 
 export async function createBehaviorSession(payload: any) {
-  const res = await fetch(`${API_BASE}/v1/behavior/session/create`, {
+  const res = await fetch(`${baseUrl()}/v1/behavior/session/create`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -931,7 +932,7 @@ export async function createBehaviorSession(payload: any) {
 }
 
 export async function runGhostSave(payload: any) {
-  const res = await fetch(`${API_BASE}/v1/behavior/ghost-save`, {
+  const res = await fetch(`${baseUrl()}/v1/behavior/ghost-save`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -941,7 +942,7 @@ export async function runGhostSave(payload: any) {
 }
 
 export async function getExitWarning(payload: any) {
-  const res = await fetch(`${API_BASE}/v1/behavior/exit-warning`, {
+  const res = await fetch(`${baseUrl()}/v1/behavior/exit-warning`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -951,7 +952,7 @@ export async function getExitWarning(payload: any) {
 }
 
 export async function recoverBehaviorSession(payload: any) {
-  const res = await fetch(`${API_BASE}/v1/behavior/recover`, {
+  const res = await fetch(`${baseUrl()}/v1/behavior/recover`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -961,7 +962,7 @@ export async function recoverBehaviorSession(payload: any) {
 }
 
 export async function recordPrintSuccess(payload: any) {
-  const res = await fetch(`${API_BASE}/v1/behavior/print-success`, {
+  const res = await fetch(`${baseUrl()}/v1/behavior/print-success`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -971,20 +972,20 @@ export async function recordPrintSuccess(payload: any) {
 }
 
 export async function getBehaviorEvents(limit: number = 100) {
-  const res = await fetch(`${API_BASE}/v1/behavior/events?limit=${limit}`);
+  const res = await fetch(`${baseUrl()}/v1/behavior/events?limit=${limit}`);
   if (!res.ok) throw new Error(`behavior events failed ${res.status}`);
   return await res.json();
 }
 
 
 export async function listInvites() {
-  const res = await fetch(`${API_BASE}/v1/invites`);
+  const res = await fetch(`${baseUrl()}/v1/invites`);
   if (!res.ok) throw new Error(`list invites failed ${res.status}`);
   return await res.json();
 }
 
 export async function createInviteCode(payload: any) {
-  const res = await fetch(`${API_BASE}/v1/invites/create`, {
+  const res = await fetch(`${baseUrl()}/v1/invites/create`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -994,7 +995,7 @@ export async function createInviteCode(payload: any) {
 }
 
 export async function validateInviteCode(payload: any) {
-  const res = await fetch(`${API_BASE}/v1/invites/validate`, {
+  const res = await fetch(`${baseUrl()}/v1/invites/validate`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -1004,7 +1005,7 @@ export async function validateInviteCode(payload: any) {
 }
 
 export async function redeemInviteCode(payload: any) {
-  const res = await fetch(`${API_BASE}/v1/invites/redeem`, {
+  const res = await fetch(`${baseUrl()}/v1/invites/redeem`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -1014,7 +1015,7 @@ export async function redeemInviteCode(payload: any) {
 }
 
 export async function disableInviteCode(payload: any) {
-  const res = await fetch(`${API_BASE}/v1/invites/disable`, {
+  const res = await fetch(`${baseUrl()}/v1/invites/disable`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -1025,7 +1026,7 @@ export async function disableInviteCode(payload: any) {
 
 
 export async function createShareLink(payload: any) {
-  const res = await fetch(`${API_BASE}/v1/share/create`, {
+  const res = await fetch(`${baseUrl()}/v1/share/create`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -1035,7 +1036,7 @@ export async function createShareLink(payload: any) {
 }
 
 export async function listShareLinks(limit: number = 100) {
-  const res = await fetch(`${API_BASE}/v1/share/list?limit=${limit}`);
+  const res = await fetch(`${baseUrl()}/v1/share/list?limit=${limit}`);
   if (!res.ok) throw new Error(`share list failed ${res.status}`);
   return await res.json();
 }

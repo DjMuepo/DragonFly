@@ -3,6 +3,10 @@
     "name": "Eye Platform",
     "slug": "eye-platform",
     "scheme": "eyeplatform",
+    "web": {
+      "bundler": "metro",
+      "output": "single"
+    },
     "ios": {
       "bundleIdentifier": "com.muepo.eyeplatform",
       "associatedDomains": [

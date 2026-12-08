@@ -1,6 +1,8 @@
 node_modules
 .expo
 .expo-shared
+dist
+dist-e2e*
 *.log
 .DS_Store
 coverage

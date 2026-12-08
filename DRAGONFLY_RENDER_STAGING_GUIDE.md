@@ -18,7 +18,25 @@ Frontend settings should match the static Expo service:
 - Root: `eye-expo`
 - Build: `npm ci && npm run build:web`
 - Publish directory: `dist`
-- `EXPO_PUBLIC_GEOMETRY_API_BASE`: staging backend public URL.
+- `EXPO_PUBLIC_GEOMETRY_API_BASE`: staging backend public URL. This is baked into the bundle at build time; it must be set **before** the build runs, and a redeploy with "Clear build cache" is required after changing it.
+
+### Required SPA routing configuration (browser refresh / deep links)
+
+The web export is an Expo Router **single-page app**: `dist/` contains only `index.html` plus hashed bundles under `/_expo/`. Without a fallback rule, refreshing or directly opening any route other than `/` (for example `/account` or `/snap/viewer`) returns Render's 404 page.
+
+Add exactly one rewrite rule in the service's **Redirects/Rewrites** tab (dashboard-created service) or keep the `routes` entry in `render.yaml` (blueprint-created service):
+
+| Source | Destination | Action |
+| ------ | ----------- | ------ |
+| `/*`   | `/index.html` | Rewrite |
+
+This is safe for assets: Render serves files that exist at the requested path directly and only applies the rewrite when no file exists, so `/_expo/*` bundles and `/assets/*` are never rewritten.
+
+Recommended response header (dashboard **Headers** tab or `headers` in `render.yaml`): path `/_expo/*`, name `Cache-Control`, value `public, max-age=31536000, immutable`. The exported bundles are content-hashed so they can be cached forever; leave `index.html` on Render's default `max-age=0` revalidation so new deploys are picked up immediately.
+
+### Keep the deployed build current
+
+With automatic deploys disabled, the static site keeps serving the **last manually deployed build** even after the rewrite rule is added or new commits are pushed. A stale build predating the session/projects work will not restore authentication or saved projects after a refresh, and a stale cached `index.html` that references purged bundles renders as a blank page. After changing frontend code, env vars, or routing rules, trigger **Manual Deploy → Clear build cache & deploy** from the branch under review and verify the `last-modified` header of `/` changes.
 
 Root `render.yaml` currently contains the production origin and service names. Make a reviewed staging-only configuration with staging names/URLs; do not commit staging secrets.
 
