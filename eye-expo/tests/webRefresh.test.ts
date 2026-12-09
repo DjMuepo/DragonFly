@@ -51,6 +51,10 @@ function buildExport(outDir: string, apiBase?: string) {
   });
   assert(result.status === 0, 'expo export failed');
   assert(existsSync(join(outDir, 'index.html')), `export must produce ${outDir}/index.html`);
+  // Apply the same post-export SPA fallback files the production build:web
+  // pipeline ships, so the browser tests run against the deployed artifact.
+  const fallback = spawnSync('node', ['scripts/spa-fallback.mjs', outDir], { cwd: ROOT, stdio: 'inherit' });
+  assert(fallback.status === 0, 'spa-fallback generation failed');
 }
 
 function ensureWebkit() {

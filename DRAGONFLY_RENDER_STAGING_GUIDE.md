@@ -22,7 +22,7 @@ Frontend settings should match the static Expo service:
 
 ### Required SPA routing configuration (browser refresh / deep links)
 
-The web export is an Expo Router **single-page app**: `dist/` contains only `index.html` plus hashed bundles under `/_expo/`. Without a fallback rule, refreshing or directly opening any route other than `/` (for example `/account` or `/snap/viewer`) returns Render's 404 page.
+The web export is an Expo Router **single-page app**. `npm run build:web` runs `expo export` and then `scripts/spa-fallback.mjs`, so `dist/` contains `index.html`, hashed bundles under `/_expo/`, plus generated per-route fallback copies (`account.html`, `account/index.html`, `snap/viewer.html`, …) and a `404.html`. The fallback files make every concrete route a real resource that Render serves before applying any rule, so refresh/deep links on concrete routes survive even a missing catch-all rule. Dynamic routes (`/challenge/:id`, `/design/:slug`) still require the rewrite rule below.
 
 Add exactly one rewrite rule in the service's **Redirects/Rewrites** tab (dashboard-created service) or keep the `routes` entry in `render.yaml` (blueprint-created service):
 
@@ -31,6 +31,21 @@ Add exactly one rewrite rule in the service's **Redirects/Rewrites** tab (dashbo
 | `/*`   | `/index.html` | Rewrite |
 
 This is safe for assets: Render serves files that exist at the requested path directly and only applies the rewrite when no file exists, so `/_expo/*` bundles and `/assets/*` are never rewritten.
+
+> **Important — blueprint `routes` do not apply to dashboard-created services.** `deployment/render.staging.yaml` declares the correct rewrite, but a static site created manually in the dashboard ignores blueprint files entirely. The rule must exist in that service's **Redirects/Rewrites** tab.
+
+#### Troubleshooting: blank screen + `account.txt`/`viewer.txt` download on refresh (December 2026 incident)
+
+**Symptom.** Browser refresh or direct navigation on `/account` or `/snap/viewer` shows a blank white page; iPhone Safari offers an `account.txt`/`viewer.txt` download. `curl -sI https://dragonfly-staging-frontend.onrender.com/account` returns `HTTP 200`, `content-length: 0`, **no `Content-Type` header**, and `last-modified` equal to the request time. Every extensionless path (including `/nonexistent`) behaves the same, while `/`, `/index.html`, and `/_expo/*.js` are served correctly.
+
+**Root cause.** A misconfigured Redirect/Rewrite rule on the dashboard-created `dragonfly-staging-frontend` service. The deployed build itself was current (the live `entry-*.js` hash matched a fresh local export) and the production `dragonfly-frontend` service with the identical build and the correct blueprint rewrite serves `text/html` on every route. A broken rule also defeats Render's clean-URL resolution (`/index` returned the empty response even though `index.html` existed), so it must be corrected — repository changes alone cannot fully compensate.
+
+**Fix (Render dashboard, staging service only).**
+1. Open the `dragonfly-staging-frontend` static site → **Redirects/Rewrites**.
+2. Delete **all** existing rules.
+3. Add exactly one rule — Source: `/*`, Destination: `/index.html`, Action: `Rewrite` — and save.
+4. **Manual Deploy → Clear build cache & deploy** from the branch under review.
+5. Verify the live service from the repo: `cd eye-expo && npm run verify:staging` (asserts real status codes, `Content-Type`, `Content-Disposition`, HTML delivery, and bundle MIME type for all app routes). Local simulations (`npm run test:http`, `npm run test:web`) are necessary but **not** sufficient — only `verify:staging` proves the live service.
 
 Recommended response header (dashboard **Headers** tab or `headers` in `render.yaml`): path `/_expo/*`, name `Cache-Control`, value `public, max-age=31536000, immutable`. The exported bundles are content-hashed so they can be cached forever; leave `index.html` on Render's default `max-age=0` revalidation so new deploys are picked up immediately.
 

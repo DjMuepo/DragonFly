@@ -49,7 +49,20 @@ services:
     envVars:
       - key: EXPO_PUBLIC_GEOMETRY_API_BASE
         value: https://dragonfly-staging-geometry-backend.onrender.com
+    # SPA fallback for deep links/browser refresh. NOTE: blueprint routes only
+    # apply to blueprint-created services. The live dragonfly-staging-frontend
+    # site was created manually in the dashboard, so this exact rule must exist
+    # in its Redirects/Rewrites tab:
+    #   Source: /*   Destination: /index.html   Action: Rewrite
+    # A misconfigured rule there answers every extensionless path with an empty
+    # 200 response without a Content-Type header (blank screen + .txt download
+    # prompt). After changing the rule, run Manual Deploy -> Clear build cache
+    # & deploy, then verify with: cd eye-expo && npm run verify:staging
     routes:
       - type: rewrite
         source: /*
         destination: /index.html
+    headers:
+      - path: /_expo/*
+        name: Cache-Control
+        value: public, max-age=31536000, immutable
