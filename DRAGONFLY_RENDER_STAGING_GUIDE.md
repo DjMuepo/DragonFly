@@ -13,14 +13,21 @@ Backend settings should match the repository's Docker service:
 - Health check: `/health`
 - Start command remains the Dockerfile command.
 
-Frontend settings should match the static Expo service:
+Frontend settings (staging) — **deploy as a FREE-plan Node web service, not a static site** (see the December 2026 incidents below; `deployment/render.staging.yaml` carries this definition):
 
+- Type: **Web Service**, Runtime: **Node**, Instance type: **Free**
 - Root: `eye-expo`
 - Build: `npm ci && npm run build:web`
-- Publish directory: `dist`
+- Start: `npm run serve:web` (runs `scripts/serve-web.mjs`: explicit SPA routing, MIME types and caching in version-controlled code — no Redirects/Rewrites dashboard configuration is used or needed)
+- Health check path: `/healthz`
 - `EXPO_PUBLIC_GEOMETRY_API_BASE`: staging backend public URL. This is baked into the bundle at build time; it must be set **before** the build runs, and a redeploy with "Clear build cache" is required after changing it.
+- `NODE_VERSION`: `24`
+- Keep the service name `dragonfly-staging-frontend` so the `*.onrender.com` URL and the backend's `EYE_ALLOWED_ORIGINS` CORS origin stay identical. To migrate the existing static site: delete (or rename) the old `dragonfly-staging-frontend` static site first, then create the web service with the same name and deploy from the branch under review.
+- The free instance spins down after ~15 minutes idle; the first request afterwards takes up to ~1 minute. Acceptable for staging; no paid infrastructure is provisioned.
 
-### Required SPA routing configuration (browser refresh / deep links)
+After every deploy, verify the live service from the repo: `cd eye-expo && npm run verify:staging`.
+
+### Required SPA routing configuration for *static-site* hosting (production `dragonfly-frontend`)
 
 The web export is an Expo Router **single-page app**. `npm run build:web` runs `expo export` and then `scripts/spa-fallback.mjs`, so `dist/` contains `index.html`, hashed bundles under `/_expo/`, plus generated per-route fallback copies (`account.html`, `account/index.html`, `snap/viewer.html`, …) and a `404.html`. The fallback files make every concrete route a real resource that Render serves before applying any rule, so refresh/deep links on concrete routes survive even a missing catch-all rule. Dynamic routes (`/challenge/:id`, `/design/:slug`) still require the rewrite rule below.
 
@@ -48,6 +55,12 @@ This is safe for assets: Render serves files that exist at the requested path di
 5. Verify the live service from the repo: `cd eye-expo && npm run verify:staging` (asserts real status codes, `Content-Type`, `Content-Disposition`, HTML delivery, and bundle MIME type for all app routes). Local simulations (`npm run test:http`, `npm run test:web`) are necessary but **not** sufficient — only `verify:staging` proves the live service.
 
 Recommended response header (dashboard **Headers** tab or `headers` in `render.yaml`): path `/_expo/*`, name `Cache-Control`, value `public, max-age=31536000, immutable`. The exported bundles are content-hashed so they can be cached forever; leave `index.html` on Render's default `max-age=0` revalidation so new deploys are picked up immediately.
+
+#### Follow-up incident (2026-12-10): fix never reached the live service — staging moved off static hosting
+
+Live re-verification on 2026-12-10 showed the identical symptom persisting. New evidence: the live `last-modified` of `/index.html` and the entry bundle was `2026-12-09 21:28:32 UTC` — **76 minutes before** commit `5f07a5f` introduced the spa-fallback generator — and `/account.html`, `/snap/viewer.html` and `/404.html` all returned `404`, proving the deployed artifact never contained the fallback files. With `autoDeploy: false` and a dashboard-created service, pushing commits deploys nothing, and the dashboard rule was also still broken. Two consecutive fixes failed to reach the live service because the static-site approach depends on out-of-repo dashboard state (the Redirects/Rewrites rule **and** a manual redeploy).
+
+Staging therefore no longer uses static hosting. `eye-expo/scripts/serve-web.mjs` (start command `npm run serve:web`) serves the `build:web` artifact with explicit SPA routing, correct MIME types, immutable `/_expo/*` caching and a `/healthz` endpoint, deployed as the free-plan Node web service defined in `deployment/render.staging.yaml`. `npm run test:serve` is the server's HTTP regression suite; `npm run verify:staging` now also detects the stale-artifact failure mode (it probes `/account.html` and `/404.html` and prints the deployed `last-modified`).
 
 ### Keep the deployed build current
 

@@ -39,30 +39,36 @@ services:
       - key: EYE_DAILY_RECONSTRUCTION_QUOTA_PER_GUEST
         value: "1"
 
+  # Staging frontend as a FREE-plan Node web service (2026-12-10).
+  #
+  # Previously a Render *static site*. Live diagnosis on 2026-12-09/10 proved
+  # that approach depends on dashboard state this repository cannot control:
+  # the dashboard-created static site had a misconfigured Redirects/Rewrites
+  # rule (every extensionless path answered with an empty 200 and no
+  # Content-Type -> blank screen + account.txt/viewer.txt download on iPhone
+  # refresh of /account and /snap/viewer), and with autoDeploy off the fixed
+  # artifact was never deployed (live last-modified predated the fix commit).
+  #
+  # scripts/serve-web.mjs now owns SPA routing, MIME types and caching in
+  # version-controlled code; no Redirects/Rewrites configuration is used or
+  # needed. The free plan spins down after ~15 min idle (first request then
+  # takes up to ~1 min); acceptable for staging and costs nothing.
+  #
+  # Keep the service name dragonfly-staging-frontend so the URL (and the
+  # backend's EYE_ALLOWED_ORIGINS CORS origin) stays identical: delete the old
+  # static site first, then create this service (see
+  # DRAGONFLY_RENDER_STAGING_GUIDE.md for exact steps).
   - type: web
     name: dragonfly-staging-frontend
-    runtime: static
+    runtime: node
+    plan: free
     autoDeploy: false
     rootDir: eye-expo
     buildCommand: npm ci && npm run build:web
-    staticPublishPath: ./dist
+    startCommand: npm run serve:web
+    healthCheckPath: /healthz
     envVars:
       - key: EXPO_PUBLIC_GEOMETRY_API_BASE
         value: https://dragonfly-staging-geometry-backend.onrender.com
-    # SPA fallback for deep links/browser refresh. NOTE: blueprint routes only
-    # apply to blueprint-created services. The live dragonfly-staging-frontend
-    # site was created manually in the dashboard, so this exact rule must exist
-    # in its Redirects/Rewrites tab:
-    #   Source: /*   Destination: /index.html   Action: Rewrite
-    # A misconfigured rule there answers every extensionless path with an empty
-    # 200 response without a Content-Type header (blank screen + .txt download
-    # prompt). After changing the rule, run Manual Deploy -> Clear build cache
-    # & deploy, then verify with: cd eye-expo && npm run verify:staging
-    routes:
-      - type: rewrite
-        source: /*
-        destination: /index.html
-    headers:
-      - path: /_expo/*
-        name: Cache-Control
-        value: public, max-age=31536000, immutable
+      - key: NODE_VERSION
+        value: "24"

@@ -16,7 +16,7 @@
  *   - builds dist-e2e and dist-e2e-noenv (set EYE_E2E_REUSE_DIST=1 to reuse existing builds)
  *   - downloads the matching WebKit build on first run
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createServer } from 'node:http';
 import { existsSync, readFileSync, statSync, rmSync } from 'node:fs';
 import { join, extname, resolve } from 'node:path';
@@ -89,6 +89,28 @@ function startRenderLikeServer(dist: string): Promise<{ port: number; close: () 
       assert(address && typeof address === 'object', 'server must listen on a port');
       resolveServer({ port: address.port, close: () => server.close() });
     });
+  });
+}
+
+/** Start the real production web server (scripts/serve-web.mjs) on a random port. */
+function startServeWeb(dist: string): Promise<{ port: number; child: ChildProcess }> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn('node', ['scripts/serve-web.mjs', dist], {
+      cwd: ROOT,
+      env: { ...process.env, PORT: '0', HOST: '127.0.0.1' },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    let output = '';
+    const timer = setTimeout(() => rejectPromise(new Error(`serve-web did not start: ${output}`)), 15000);
+    child.stdout!.on('data', (chunk: Buffer) => {
+      output += chunk.toString();
+      const match = output.match(/http:\/\/[^:]+:(\d+)/);
+      if (match) {
+        clearTimeout(timer);
+        resolvePromise({ port: Number(match[1]), child });
+      }
+    });
+    child.on('exit', (code) => rejectPromise(new Error(`serve-web exited early (code ${code}): ${output}`)));
   });
 }
 
@@ -198,6 +220,33 @@ async function run() {
       for (const r of jsResponses) assert(r.status === 200 && r.type.includes('javascript'), `bundle must load as JS from nested route: ${r.url} -> ${r.status} ${r.type}`);
       console.log('PASS nested route /snap/viewer loads bundles with correct type');
       await page.close();
+    }
+
+    // 3b. The same deep-route refresh scenario through the REAL production
+    //     web server (scripts/serve-web.mjs) that staging now runs on Render,
+    //     covering the live incident end-to-end in the iPhone WebKit profile.
+    {
+      const { port: servePort, child } = await startServeWeb('dist-e2e');
+      const serveBase = `http://127.0.0.1:${servePort}`;
+      try {
+        const page = await context.newPage();
+        const errors: string[] = [];
+        page.on('pageerror', (e) => errors.push(e.message));
+        page.on('response', (r) => { if (r.status() >= 400 && r.url().startsWith(serveBase)) errors.push(`HTTP ${r.status()} ${r.url()}`); });
+        await page.goto(`${serveBase}/account`, { waitUntil: 'networkidle' });
+        await waitForText(page, 'Sign up');
+        await page.reload({ waitUntil: 'networkidle' });
+        await waitForText(page, 'Sign up');
+        await page.goto(`${serveBase}/snap/viewer`, { waitUntil: 'networkidle' });
+        await waitForText(page, '3D Preview');
+        await page.reload({ waitUntil: 'networkidle' });
+        await waitForText(page, '3D Preview');
+        assert(errors.length === 0, `serve-web refresh must load without errors: ${errors.join('; ')}`);
+        console.log('PASS serve-web: refresh on /account and /snap/viewer renders in WebKit');
+        await page.close();
+      } finally {
+        child.kill();
+      }
     }
 
     // 4. Session restoration: a stored session survives direct navigation and refresh.
