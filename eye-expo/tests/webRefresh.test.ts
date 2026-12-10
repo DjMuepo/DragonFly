@@ -241,8 +241,15 @@ async function run() {
         await waitForText(page, '3D Preview');
         await page.reload({ waitUntil: 'networkidle' });
         await waitForText(page, '3D Preview');
+        // Query parameters must survive direct navigation AND refresh.
+        await page.goto(`${serveBase}/snap/viewer?projectId=p1&revision=2`, { waitUntil: 'networkidle' });
+        await waitForText(page, '3D Preview');
+        assert(new URL(page.url()).search === '?projectId=p1&revision=2', `query params must survive direct navigation, got "${new URL(page.url()).search}"`);
+        await page.reload({ waitUntil: 'networkidle' });
+        await waitForText(page, '3D Preview');
+        assert(new URL(page.url()).search === '?projectId=p1&revision=2', `query params must survive refresh, got "${new URL(page.url()).search}"`);
         assert(errors.length === 0, `serve-web refresh must load without errors: ${errors.join('; ')}`);
-        console.log('PASS serve-web: refresh on /account and /snap/viewer renders in WebKit');
+        console.log('PASS serve-web: refresh on /account and /snap/viewer renders in WebKit (query params preserved)');
         await page.close();
       } finally {
         child.kill();

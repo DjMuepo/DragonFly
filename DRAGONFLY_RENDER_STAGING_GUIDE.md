@@ -62,6 +62,8 @@ Live re-verification on 2026-12-10 showed the identical symptom persisting. New 
 
 Staging therefore no longer uses static hosting. `eye-expo/scripts/serve-web.mjs` (start command `npm run serve:web`) serves the `build:web` artifact with explicit SPA routing, correct MIME types, immutable `/_expo/*` caching and a `/healthz` endpoint, deployed as the free-plan Node web service defined in `deployment/render.staging.yaml`. `npm run test:serve` is the server's HTTP regression suite; `npm run verify:staging` now also detects the stale-artifact failure mode (it probes `/account.html` and `/404.html` and prints the deployed `last-modified`).
 
+**Migration, exact service configuration and rollback steps: see [DRAGONFLY_RENDER_NODE_DEPLOYMENT_GUIDE.md](DRAGONFLY_RENDER_NODE_DEPLOYMENT_GUIDE.md).** Live re-verification on 2026-12-10 21:45 UTC confirmed the artifact is now fresh (fallback files deployed) but the broken dashboard rule still answers every extensionless route with an empty `200` and no `Content-Type`; the web-service migration is the remaining fix.
+
 ### Keep the deployed build current
 
 With automatic deploys disabled, the static site keeps serving the **last manually deployed build** even after the rewrite rule is added or new commits are pushed. A stale build predating the session/projects work will not restore authentication or saved projects after a refresh, and a stale cached `index.html` that references purged bundles renders as a blank page. After changing frontend code, env vars, or routing rules, trigger **Manual Deploy → Clear build cache & deploy** from the branch under review and verify the `last-modified` header of `/` changes.

@@ -17,7 +17,7 @@
  * Usage: npm run test:serve   (set EYE_E2E_REUSE_DIST=1 to reuse ./dist)
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { get as httpGet } from 'node:http';
 import { join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
@@ -115,12 +115,44 @@ async function run() {
     await expectHtmlApp(base, '/nonexistent-xyz-12345', entryPath);
     console.log('PASS dynamic and unknown extensionless routes fall back to the app shell');
 
+    // Query strings never change resolution: routes still get the app shell
+    // and assets still resolve, so ?projectId=... / cache-buster URLs survive
+    // direct navigation and refresh.
+    await expectHtmlApp(base, '/account?tab=profile', entryPath);
+    await expectHtmlApp(base, '/snap/viewer?projectId=p1&revision=2', entryPath);
+    console.log('PASS query parameters do not break route resolution');
+
     // Hashed bundle: correct MIME type and immutable caching.
     const bundle = await fetch(`${base}${entryPath}`);
     assert(bundle.status === 200, `entry bundle must return 200, got ${bundle.status}`);
     assert((bundle.headers.get('content-type') || '').includes('javascript'), `entry bundle must be served as JavaScript, got "${bundle.headers.get('content-type')}"`);
     assert((bundle.headers.get('cache-control') || '') === 'public, max-age=31536000, immutable', 'hashed /_expo bundle must be immutable');
+    const bundleWithQuery = await fetch(`${base}${entryPath}?v=1`);
+    assert(bundleWithQuery.status === 200 && (bundleWithQuery.headers.get('content-type') || '').includes('javascript'), 'bundle with a query string must still resolve as JavaScript');
     console.log('PASS entry bundle served as JavaScript with immutable caching');
+
+    // Model artifacts (GLB/STL): correct model MIME types when present, and a
+    // plain 404 - never the HTML app shell - when missing, so frontend SPA
+    // routing can never corrupt a model download or export.
+    const fixtureDir = join(DIST, '__model-fixtures__');
+    mkdirSync(fixtureDir, { recursive: true });
+    try {
+      writeFileSync(join(fixtureDir, 'bottle.glb'), Buffer.from('glTF\u0002fixture'));
+      writeFileSync(join(fixtureDir, 'bottle.stl'), Buffer.from('solid fixture\nendsolid fixture\n'));
+      const glb = await fetch(`${base}/__model-fixtures__/bottle.glb`);
+      assert(glb.status === 200 && glb.headers.get('content-type') === 'model/gltf-binary', `GLB must be served as model/gltf-binary, got ${glb.status} ${glb.headers.get('content-type')}`);
+      assert(!glb.headers.get('content-disposition'), 'GLB must not carry Content-Disposition');
+      const stl = await fetch(`${base}/__model-fixtures__/bottle.stl`);
+      assert(stl.status === 200 && stl.headers.get('content-type') === 'model/stl', `STL must be served as model/stl, got ${stl.status} ${stl.headers.get('content-type')}`);
+      for (const missingModel of ['/__model-fixtures__/missing.glb', '/exports/missing.stl']) {
+        const res = await fetch(`${base}${missingModel}`);
+        const type = res.headers.get('content-type') || '';
+        assert(res.status === 404 && !type.includes('text/html'), `${missingModel} must 404 plainly, got ${res.status} ${type}`);
+      }
+    } finally {
+      rmSync(fixtureDir, { recursive: true, force: true });
+    }
+    console.log('PASS GLB/STL served with model MIME types; missing models 404 plainly');
 
     // Missing assets are genuine 404s, never masked as HTML.
     for (const missing of ['/missing.png', '/_expo/static/js/web/entry-0000000000000000.js', '/favicon-does-not-exist.ico']) {
