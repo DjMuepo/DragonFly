@@ -1,0 +1,340 @@
+"""Phase 3 endpoints: photo checks, geometry analysis, component preview/cleanup, orientation and quality report.
+
+Installed from main.py so these routes share the same runtime, auth, jobs and project service.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import threading
+import time
+from io import BytesIO
+from pathlib import Path
+from typing import Optional
+from urllib.parse import urlparse
+
+import numpy as np
+import trimesh
+from fastapi import BackgroundTasks, Depends, File, Header, HTTPException, Request, UploadFile
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
+
+from . import geometry_analysis as ga
+from . import image_intelligence as ii
+from . import orientation as ori
+from .mesh_editing import validate_for_print
+from .mesh_factory import infer_preset, slugify
+from .physical_units import load_scale_metadata, save_scale_metadata
+from .projects import ProjectError
+from .providers import ReconstructionOutput, provider_capabilities
+
+HEAVY = threading.Semaphore(1)
+PHOTO_MAX_BYTES_FALLBACK = 12 * 1024 * 1024
+
+
+class CleanupRequest(BaseModel):
+    label: str = "Object"
+    model_url: str
+    project_id: str
+    base_revision_id: Optional[str] = None
+    action: str = Field(default="remove", pattern="^(remove|keep)$")
+    component_ids: list[str] = Field(default_factory=list, max_length=5000)
+    recommended: bool = False
+    confirm: bool = False
+    allow_large_removal: bool = False
+
+
+class OrientRequest(BaseModel):
+    label: str = "Object"
+    model_url: str
+    project_id: str
+    base_revision_id: Optional[str] = None
+    source_up: Optional[str] = Field(default=None, pattern=r"^[+-][xyz]$")
+    center: bool = False
+    ground: bool = False
+    confirm: bool = False
+
+
+def _fail(status: int, code: str, message: str):
+    raise HTTPException(status_code=status, detail={"code": code, "message": message})
+
+
+def install(m) -> None:
+    app, RUNTIME, PROJECTS, MODELS_DIR = m.app, m.RUNTIME, m.PROJECTS, m.MODELS_DIR
+    optional_auth = m.optional_auth
+
+    def required(auth=Depends(optional_auth)):
+        if auth is None:
+            raise HTTPException(status_code=401, detail="Sign in to continue.")
+        return auth
+
+    def resolve(auth, project_id: str, model_name: str, base_revision_id: str | None = None):
+        filename = Path(model_name).name
+        try:
+            project, revision = PROJECTS.authorize_model(auth[0], filename, project_id)
+        except ProjectError as error:
+            raise HTTPException(status_code=error.status_code, detail=str(error)) from None
+        if project is None or revision is None:
+            raise HTTPException(status_code=404, detail="Model not found.")
+        if base_revision_id and base_revision_id != revision["id"]:
+            _fail(409, "revision_stale", "This model changed since you loaded it. Reload the project and try again.")
+        PROJECTS.restore_sidecars(revision)
+        path = MODELS_DIR / filename
+        if not filename.lower().endswith(".glb") or not path.is_file():
+            raise HTTPException(status_code=404, detail="The model file is unavailable.")
+        return project, revision, path
+
+    def analyse_path(path: Path):
+        metadata = load_scale_metadata(path)
+        loaded = ga.load_mesh_preserving(path)
+        analysis = ga.analyze_mesh(loaded, metadata.status, 1000.0 if metadata.status == "calibrated" else None)
+        return loaded, analysis, metadata
+
+    def guarded(fn):
+        if not HEAVY.acquire(blocking=False):
+            _fail(429, "busy", "The server is processing another geometry task. Try again in a moment.")
+        try:
+            return fn()
+        except ga.GeometryAnalysisError as error:
+            _fail(422, "geometry_unreadable", str(error))
+        except ga.ComponentSelectionError as error:
+            _fail(error.status_code, error.code, str(error))
+        finally:
+            HEAVY.release()
+
+    @app.get("/v1/geometry/capabilities")
+    def capabilities():
+        caps = provider_capabilities()
+        return {
+            "provider": caps,
+            "multi_view_inference": caps["multi_view_inference"],
+            "note": "The reconstruction provider reads exactly one photo. Extra photos help you pick the best view but do not change the reconstruction." if not caps["multi_view_inference"] else "",
+            "features": ["photo_check", "isolation_preview", "geometry_analysis", "component_cleanup", "orientation", "quality_report"],
+        }
+
+    @app.post("/v1/geometry/photo-check")
+    async def photo_check(image: UploadFile = File(...), auth=Depends(optional_auth)):
+        limit = getattr(RUNTIME.settings, "upload_max_bytes", PHOTO_MAX_BYTES_FALLBACK)
+        content = await image.read(limit + 1)
+        if not content or len(content) > limit:
+            _fail(413, "image_too_large", "The photo is empty or exceeds the upload limit.")
+
+        def work():
+            started = time.time()
+            try:
+                picture = ii.open_oriented(content)
+            except ii.IsolationError as error:
+                _fail(400, error.code, str(error))
+            seg = ii.segment(picture)
+            quality = ii.quality_report(picture, seg)
+            preview = base64.b64encode(ii.mask_preview_png(picture, seg)).decode("ascii")
+            caps = provider_capabilities()
+            return {
+                "quality": quality,
+                "isolation": {"status": seg["status"], "reasons": seg.get("reasons", []), "objects": seg.get("objects", 0), "coverage": seg.get("coverage"), "bbox": seg.get("bbox"), "preview_png_base64": preview},
+                "provider": {"max_source_images": caps["max_source_images"], "multi_view_inference": caps["multi_view_inference"], "background": caps["preferred_background"]},
+                "processing_ms": int((time.time() - started) * 1000),
+            }
+        return guarded(work)
+
+    @app.get("/v1/projects/{project_id}/models/{model_name}/analysis")
+    def geometry_analysis(project_id: str, model_name: str, auth=Depends(required)):
+        _, revision, path = resolve(auth, project_id, model_name)
+
+        def work():
+            started = time.time()
+            loaded, analysis, metadata = analyse_path(path)
+            suggestion = ori.suggest_orientation(loaded.mesh, "+y")
+            return {"ok": True, "revision_id": revision["id"], "revision_seq": revision["seq"], **ga.public_analysis(analysis), "orientation": suggestion, "up_axis_confirmed": metadata.up_axis, "processing_ms": int((time.time() - started) * 1000)}
+        return guarded(work)
+
+    @app.get("/v1/projects/{project_id}/models/{model_name}/components/preview.glb")
+    def component_preview(project_id: str, model_name: str, highlight: str = "", remove: str = "", flagged: bool = False, auth=Depends(required)):
+        _, _, path = resolve(auth, project_id, model_name)
+        highlight_ids = [v for v in highlight.split(",") if v][:200]
+        remove_ids = [v for v in remove.split(",") if v][:200]
+
+        def work():
+            loaded, analysis, _ = analyse_path(path)
+            if highlight_ids:
+                ga.validate_component_ids(analysis, highlight_ids)
+            if remove_ids:
+                ga.validate_component_ids(analysis, remove_ids)
+            overlay = ga.preview_mesh(loaded.mesh, analysis, highlight_ids, remove_ids, mark_flagged=flagged)
+            return Response(overlay.export(file_type="glb"), media_type="model/gltf-binary", headers={"Cache-Control": "no-store"})
+        return guarded(work)
+
+    @app.get("/v1/projects/{project_id}/models/{model_name}/quality-report")
+    def quality_report(project_id: str, model_name: str, auth=Depends(required)):
+        project, revision, path = resolve(auth, project_id, model_name)
+
+        def work():
+            loaded, analysis, metadata = analyse_path(path)
+            suggestion = ori.suggest_orientation(loaded.mesh, "+y")
+            source_quality = None
+            if project["source_artifact_id"]:
+                artifact = RUNTIME.repo.get_artifact(project["source_artifact_id"])
+                try:
+                    source_path = RUNTIME.artifacts.path_for(artifact) if artifact else None
+                    if source_path and source_path.is_file() and source_path.stat().st_size < 25_000_000:
+                        picture = ii.open_oriented(source_path.read_bytes())
+                        source_quality = ii.quality_report(picture, ii.segment(picture))
+                except (OSError, ii.IsolationError):
+                    source_quality = None
+            return {"ok": True, "revision_id": revision["id"], "revision_seq": revision["seq"], **build_report(analysis, metadata, suggestion, source_quality, provider_capabilities())}
+        return guarded(work)
+
+    def prepare_cleanup(auth, payload: CleanupRequest):
+        if not payload.confirm:
+            _fail(422, "confirmation_required", "Confirm the cleanup before it is applied.")
+        filename = Path(urlparse(payload.model_url).path).name
+        _, revision, path = resolve(auth, payload.project_id, filename, payload.base_revision_id)
+
+        def work():
+            loaded, analysis, metadata = analyse_path(path)
+            ids = analysis["recommended_remove_ids"] if payload.recommended else payload.component_ids
+            if payload.recommended and not ids:
+                _fail(422, "nothing_to_remove", "No probable debris was found, so there is nothing to clean up.")
+            ids = ga.validate_component_ids(analysis, ids)
+            action = "remove" if payload.recommended else payload.action
+            keep, plan = ga.plan_cleanup(analysis, action, ids, payload.allow_large_removal)
+            return ids, action, plan
+        return revision, guarded(work)
+
+    @app.post("/v1/geometry/cleanup", response_model=m.GeometryJobResponse, status_code=202)
+    def cleanup(payload: CleanupRequest, request: Request, background: BackgroundTasks, idempotency_key: Optional[str] = Header(default=None), auth=Depends(required)):
+        revision, (ids, action, plan) = prepare_cleanup(auth, payload)
+        label = m.classify_label(payload.label)
+        fingerprint = hashlib.sha256(f"cleanup|{payload.model_url}|{action}|{','.join(sorted(ids))}|{payload.allow_large_removal}|{payload.project_id}".encode()).hexdigest()
+        return m._queue_derived_job(request, background, "edit", "deterministic-mesh-editor", "deterministic_edit", auth, payload.model_url, payload.project_id, idempotency_key, fingerprint, run_cleanup, label, payload.model_url, action, ids, payload.allow_large_removal)
+
+    def export_revision(mesh: trimesh.Trimesh, label: str, metadata, features_from: Path | None) -> tuple[str, Path]:
+        """Write GLB (metres when calibrated, otherwise model units) and STL (mm when calibrated) without destructive merging."""
+        name = f"{slugify(label)}-{str(int(time.time() * 1000))[-7:]}.glb"
+        glb_path = MODELS_DIR / name
+        mesh.export(glb_path, file_type="glb")
+        stl_mesh = mesh.copy()
+        if metadata.status == "calibrated":
+            stl_mesh.apply_scale(1000.0)
+        stl_mesh.export(glb_path.with_suffix(".stl"), file_type="stl")
+        save_scale_metadata(glb_path, metadata)
+        if features_from is not None and features_from.with_suffix(".features.json").is_file():
+            glb_path.with_suffix(".features.json").write_bytes(features_from.with_suffix(".features.json").read_bytes())
+        return name, glb_path
+
+    def validation_for(mesh: trimesh.Trimesh, metadata) -> dict:
+        welded = mesh.copy()
+        welded.merge_vertices()
+        if metadata.status == "calibrated":
+            welded.apply_scale(1000.0)
+        return validate_for_print(welded, metadata.status)
+
+    def finish(job, base_url, label, model_path, metadata, summary, operations, validation, engine="deterministic-mesh-editor"):
+        generated = ReconstructionOutput(engine=engine, model_name=model_path.name, model_path=model_path, stl_name=model_path.with_suffix(".stl").name, stl_path=model_path.with_suffix(".stl"), detected_family=infer_preset(label), notes=summary, provider_kind="deterministic_edit")
+        job.update(status="done", progress=100, provider=engine, provider_kind="deterministic_edit",
+                   result=m._model_response(base_url, job["job_id"], label, generated, {"change_kind": "geometry", "edit_summary": summary, "operations": operations, "validation": validation}).model_dump())
+
+    def run_cleanup(job_id, base_url, label, model_url, action, ids, allow_large):
+        job = m.JOBS[job_id]
+        job.update(status="processing", progress=35)
+        try:
+            path = m._source_model_path(model_url)
+            if not HEAVY.acquire(timeout=60):
+                raise ValueError("The server is busy. Try again in a moment.")
+            try:
+                loaded, analysis, metadata = analyse_path(path)
+                ids = ga.validate_component_ids(analysis, ids)
+                keep, plan = ga.plan_cleanup(analysis, action, ids, allow_large)
+                cleaned = ga.apply_cleanup(loaded.mesh, keep)
+                name, out = export_revision(cleaned, f"{label}-cleaned", metadata, path)
+                validation = validation_for(cleaned, metadata)
+            finally:
+                HEAVY.release()
+            summary = f"Removed {len(plan['removed_component_ids'])} part(s) ({plan['removed_faces']} faces). Original mesh, textures and scale kept; previous revision is available via Undo."
+            finish(job, base_url, label, out, metadata, summary, ["component cleanup: " + ",".join(plan["removed_component_ids"])], validation)
+        except (ga.ComponentSelectionError, ga.GeometryAnalysisError, ValueError) as error:
+            job.update(status="error", progress=100, error=str(error), error_code=getattr(error, "code", "cleanup_failed"))
+        except Exception:
+            job.update(status="error", progress=100, error="The cleanup could not be applied. The original model is unchanged.", error_code="cleanup_failed")
+
+    @app.post("/v1/geometry/orient", response_model=m.GeometryJobResponse, status_code=202)
+    def orient(payload: OrientRequest, request: Request, background: BackgroundTasks, idempotency_key: Optional[str] = Header(default=None), auth=Depends(required)):
+        if not payload.confirm:
+            _fail(422, "confirmation_required", "Confirm the orientation change before it is applied.")
+        if (payload.source_up in (None, "+y")) and not payload.center and not payload.ground:
+            _fail(422, "nothing_to_change", "Choose a rotation, centring or ground alignment.")
+        filename = Path(urlparse(payload.model_url).path).name
+        resolve(auth, payload.project_id, filename, payload.base_revision_id)
+        label = m.classify_label(payload.label)
+        fingerprint = hashlib.sha256(f"orient|{payload.model_url}|{payload.source_up}|{payload.center}|{payload.ground}|{payload.project_id}".encode()).hexdigest()
+        return m._queue_derived_job(request, background, "edit", "deterministic-mesh-editor", "deterministic_edit", auth, payload.model_url, payload.project_id, idempotency_key, fingerprint, run_orient, label, payload.model_url, payload.source_up, payload.center, payload.ground)
+
+    def run_orient(job_id, base_url, label, model_url, source_up, center, ground):
+        job = m.JOBS[job_id]
+        job.update(status="processing", progress=35)
+        try:
+            path = m._source_model_path(model_url)
+            if not HEAVY.acquire(timeout=60):
+                raise ValueError("The server is busy. Try again in a moment.")
+            try:
+                metadata = load_scale_metadata(path)
+                loaded = ga.load_mesh_preserving(path)
+                before = np.sort(np.ptp(np.asarray(loaded.mesh.vertices), axis=0))
+                oriented = ori.apply_orientation(loaded.mesh, source_up, center, ground)
+                after = np.sort(np.ptp(np.asarray(oriented.vertices), axis=0))
+                if not np.allclose(before, after, rtol=1e-6, atol=1e-9):
+                    raise ValueError("Orientation would change the model's dimensions, so it was not applied.")
+                new_metadata = type(metadata)(**{**metadata.__dict__, "up_axis": "y" if source_up else metadata.up_axis})
+                name, out = export_revision(oriented, f"{label}-oriented", new_metadata, path)
+                validation = validation_for(oriented, new_metadata)
+            finally:
+                HEAVY.release()
+            parts = [f"rotated so {source_up} faces up" if source_up and source_up != "+y" else None, "centred" if center else None, "placed on ground" if ground else None]
+            summary = "Orientation updated: " + ", ".join(p for p in parts if p) + ". Dimensions unchanged."
+            finish(job, base_url, label, out, new_metadata, summary, ["orientation: " + ", ".join(p for p in parts if p)], validation)
+        except ValueError as error:
+            job.update(status="error", progress=100, error=str(error), error_code="orientation_failed")
+        except Exception:
+            job.update(status="error", progress=100, error="The orientation could not be applied. The original model is unchanged.", error_code="orientation_failed")
+
+
+def build_report(analysis: dict, metadata, orientation: dict, source_quality: dict | None, caps: dict) -> dict:
+    """Plain-language assessment built only from measured facts and labelled heuristics."""
+    summary = analysis["summary"]
+    integrity = summary["integrity"]
+    source_issues = [f["message"] for f in (source_quality or {}).get("findings", []) if f["level"] == "warn"]
+    geometry_issues: list[str] = []
+    if integrity["nonmanifold_edges"]:
+        geometry_issues.append(f"{integrity['nonmanifold_edges']} non-manifold edge(s) were found.")
+    if integrity["boundary_edges"]:
+        geometry_issues.append(f"The surface has open boundaries ({integrity['boundary_edges']} open edge(s)), so it is not watertight.")
+    if integrity["degenerate_faces"]:
+        geometry_issues.append(f"{integrity['degenerate_faces']} zero-area face(s) were found.")
+    flagged = analysis["recommended_remove_ids"]
+    review = [c for c in analysis["components"] if c["category"] == "small_part_review"]
+    actions: list[str] = []
+    if flagged:
+        actions.append(f"Review {len(flagged)} probable floating piece(s) and remove them if they are not part of your object.")
+    if review:
+        actions.append(f"{len(review)} small piece(s) touch or sit inside the model; they were kept. Check them in the parts list.")
+    if orientation["status"] == "rotation_suggested":
+        actions.append(f"The model may be lying on its side or upside down (suggested up: {orientation['suggested_up']}). Confirm before changing it.")
+    elif orientation["status"] == "ambiguous":
+        actions.append("The upright direction could not be determined. Rotate it manually if it looks wrong.")
+    if metadata.status != "calibrated":
+        actions.append("Enter a real measurement to calibrate physical size.")
+    if source_issues:
+        actions.append("Retake the photo to address the issues listed above, then regenerate if needed.")
+    if caps["max_source_images"] <= 1:
+        actions.append("Extra photos do not improve this model: the current provider reads one photo only.")
+    return {
+        "source_image": {"kind": "image_heuristic", "available": source_quality is not None, "issues": source_issues, "note": "Photo checks are heuristics, not a measure of model accuracy."},
+        "geometry": {"issues": geometry_issues, "faces": summary["faces"], "vertices": summary["vertices"], "components": summary["component_count"], "watertight": integrity["watertight"], "disconnected_components": max(0, summary["component_count"] - 1), "probable_debris_components": len(flagged)},
+        "physical_scale": {"status": metadata.status, "dimensions_mm": summary["dimensions_mm"], "note": "Calibrated from one user-supplied measurement along one axis; other dimensions follow from the reconstruction and are not independently verified." if metadata.status == "calibrated" else "Not calibrated: sizes are in arbitrary model units."},
+        "printability": {"watertight": integrity["watertight"], "wall_thickness": "not_measured", "dimensional_fidelity": "not_measured", "manufacturing_ready": "not_assessed", "note": "A watertight mesh is not necessarily printable. Wall thickness, overhangs and fit were not measured."},
+        "orientation": {"status": orientation["status"], "suggested_up": orientation.get("suggested_up"), "reason": orientation["reason"]},
+        "reconstruction_confidence": "not_measured",
+        "additional_photos": {"recommended": bool(source_issues), "improves_current_provider": caps["multi_view_inference"], "reason": "The current provider uses one photo, so a better single photo is the only way photos help." if not caps["multi_view_inference"] else "More views may help."},
+        "next_actions": actions or ["No issues were detected by the automated checks. Inspect the model visually before relying on it."],
+    }

@@ -13,11 +13,11 @@ class RequestSizeLimitMiddleware:
         self.upload_max_bytes = max(1024, upload_max_bytes)
 
     async def __call__(self, scope, receive, send):
-        sensitive = scope.get("path", "").startswith(("/v1/auth/", "/v1/projects", "/v1/geometry/generate", "/v1/geometry/edit", "/v1/geometry/calibrate"))
+        sensitive = scope.get("path", "").startswith(("/v1/auth/", "/v1/projects", "/v1/geometry/generate", "/v1/geometry/edit", "/v1/geometry/calibrate", "/v1/geometry/cleanup", "/v1/geometry/orient", "/v1/geometry/photo-check"))
         if scope["type"] != "http" or not sensitive:
             await self.app(scope, receive, send)
             return
-        maximum = self.upload_max_bytes if scope["path"].startswith("/v1/geometry/generate-from-image") else 64 * 1024
+        maximum = self.upload_max_bytes if scope["path"].startswith(("/v1/geometry/generate-from-image", "/v1/geometry/photo-check")) else 64 * 1024
         headers = dict(scope.get("headers", []))
         raw_length = headers.get(b"content-length")
         if raw_length:

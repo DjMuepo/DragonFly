@@ -521,7 +521,7 @@ def generate_geometry(payload: GeometryRequest, request: Request, background: Ba
     return _create_geometry_job(request, background, label, payload.confidence, prompt=payload.prompt, quality_mode=payload.quality_mode, owner=auth[0] if auth else None, idempotency_key=idempotency_key, fingerprint=fingerprint)
 
 @app.post("/v1/geometry/generate-from-image", response_model=GeometryJobResponse, status_code=202)
-async def generate_geometry_from_image(request: Request, background: BackgroundTasks, idempotency_key: Optional[str] = Header(default=None), auth=Depends(optional_auth), label: str = Form(default="Object"), confidence: float = Form(default=0.7), quality_mode: Literal["FAST", "STANDARD", "HIGH_QUALITY"] = Form(default="STANDARD"), image: Optional[UploadFile] = File(default=None)):
+async def generate_geometry_from_image(request: Request, background: BackgroundTasks, idempotency_key: Optional[str] = Header(default=None), auth=Depends(optional_auth), label: str = Form(default="Object"), confidence: float = Form(default=0.7), quality_mode: Literal["FAST", "STANDARD", "HIGH_QUALITY"] = Form(default="STANDARD"), isolation: Literal["off", "auto", "confirmed"] = Form(default="off"), crop_box: Optional[str] = Form(default=None), image: Optional[UploadFile] = File(default=None)):
     if image is None:
         raise HTTPException(status_code=400, detail="An image is required for AI reconstruction")
     content = await image.read(RUNTIME.settings.upload_max_bytes + 1)
@@ -532,15 +532,26 @@ async def generate_geometry_from_image(request: Request, background: BackgroundT
             source.verify()
     except (UnidentifiedImageError, OSError, ValueError):
         raise HTTPException(status_code=400, detail="The uploaded file is not a valid image") from None
-    fingerprint = hashlib.sha256(content + f"|{label}|{confidence}|{quality_mode}".encode()).hexdigest()
+    fingerprint_suffix = "" if isolation == "off" else f"|{isolation}|{crop_box}"
+    fingerprint = hashlib.sha256(content + f"|{label}|{confidence}|{quality_mode}{fingerprint_suffix}".encode()).hexdigest()
+    original_content = content
+    isolation_report = None
+    if isolation != "off" and not (idempotency_key and JOBS.repo.find_job_by_idempotency(auth[0]["id"] if auth else "guest", idempotency_key)):
+        from .image_intelligence import IsolationError, isolate_for_submission, parse_crop_box
+        try:
+            with PREPROCESSING_LOCK:
+                content, isolation_report = isolate_for_submission(content, isolation, parse_crop_box(crop_box), alpha=False)
+        except IsolationError as error:
+            raise HTTPException(status_code=422, detail={"code": error.code, "message": str(error)}) from None
     if idempotency_key:
         existing = JOBS.repo.find_job_by_idempotency(auth[0]["id"] if auth else "guest", idempotency_key)
         if existing:
             return _create_geometry_job(request, background, label, confidence, quality_mode=quality_mode, owner=auth[0] if auth else None, idempotency_key=idempotency_key, fingerprint=fingerprint)
-    saved_name = f"{uuid.uuid4().hex}_{Path(image.filename or 'scan.jpg').name}"
+    upload_name = "isolated.jpg" if isolation_report else Path(image.filename or "scan.jpg").name
+    saved_name = f"{uuid.uuid4().hex}_{upload_name}"
     image_path = UPLOADS_DIR / saved_name
     image_path.write_bytes(content)
-    source_file = RUNTIME.artifacts.save_source_image(content, image.filename or "scan.jpg").name if auth else None
+    source_file = RUNTIME.artifacts.save_source_image(original_content, image.filename or "scan.jpg").name if auth else None
     detected = classify_label(label, image_path.name if image_path else None)
     return _create_geometry_job(request, background, detected, confidence, image_path=image_path, quality_mode=quality_mode, owner=auth[0] if auth else None, source_file=source_file, idempotency_key=idempotency_key, fingerprint=fingerprint)
 
@@ -605,3 +616,8 @@ def download_model(model_name: str, exp: Optional[str] = None, sig: Optional[str
         raise HTTPException(status_code=404, detail="Model file is not available in storage")
     media_type = "model/gltf-binary" if path.suffix.lower() == ".glb" else "model/stl"
     return FileResponse(path, media_type=media_type, filename=path.name)
+
+
+from . import intelligence_routes as _intelligence_routes  # noqa: E402
+
+_intelligence_routes.install(__import__("sys").modules[__name__])

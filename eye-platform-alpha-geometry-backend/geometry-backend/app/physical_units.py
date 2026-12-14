@@ -36,6 +36,8 @@ class ScaleMetadata:
     calibrated_axis: str | None = None
     calibrated_value_mm: float | None = None
     source_measurement: str | None = None
+    # Axis (x/y/z) confirmed to point up. None = unknown; calibration then keeps the legacy Z-is-height convention.
+    up_axis: str | None = None
 
 
 def metadata_path(model_path: Path) -> Path:
@@ -51,7 +53,9 @@ def load_scale_metadata(model_path: Path) -> ScaleMetadata:
     if not path.is_file():
         return ScaleMetadata()
     try:
-        return ScaleMetadata(**json.loads(path.read_text(encoding="utf-8")))
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        known = {field: raw[field] for field in ScaleMetadata.__dataclass_fields__ if field in raw}
+        return ScaleMetadata(**known)
     except (TypeError, ValueError, json.JSONDecodeError):
         return ScaleMetadata()
 
@@ -102,6 +106,9 @@ def export_manufacturing_mesh(mesh_mm: trimesh.Trimesh, label: str, models_dir: 
 def calibrate_mesh(source_glb: Path, measurement: str) -> tuple[trimesh.Trimesh, ScaleMetadata]:
     raw = trimesh.load(source_glb, force="mesh")
     axis, axis_name, value_mm = parse_known_measurement(measurement)
+    previous = load_scale_metadata(source_glb)
+    if previous.up_axis == "y" and axis in (1, 2):
+        axis = 3 - axis  # confirmed Y-up model: height is Y, depth is Z
     current = float(raw.extents[axis])
     if current <= 0:
         raise ValueError(f"The model has no measurable {axis_name}.")
@@ -111,5 +118,6 @@ def calibrate_mesh(source_glb: Path, measurement: str) -> tuple[trimesh.Trimesh,
         calibrated_axis=axis_name,
         calibrated_value_mm=round(value_mm, 6),
         source_measurement=measurement.strip(),
+        up_axis=previous.up_axis,
     )
     return raw, metadata

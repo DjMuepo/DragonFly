@@ -499,3 +499,21 @@ def reconstruct(request: ReconstructionRequest, models_dir: Path, allow_procedur
         return ReconstructionOutput(
             **{**fallback.__dict__, "notes": f"{fallback.notes} Requested provider '{provider.name}' failed: {error}"}
         )
+
+PROVIDER_CAPABILITIES = {
+    "replicate-remote-gpu": {"max_source_images": 1, "multi_view_inference": False, "accepts_alpha": False, "preferred_background": "neutral_gray", "input_format": "jpeg_data_url", "paid": True},
+    "triposr": {"max_source_images": 1, "multi_view_inference": False, "accepts_alpha": True, "preferred_background": "neutral_gray", "input_format": "image_file", "paid": False},
+    "dpt-depth-mesh": {"max_source_images": 1, "multi_view_inference": False, "accepts_alpha": False, "preferred_background": "white_or_neutral", "input_format": "image_file", "paid": False},
+    "mock-test": {"max_source_images": 1, "multi_view_inference": False, "accepts_alpha": False, "preferred_background": "neutral_gray", "input_format": "image_file", "paid": False},
+    "procedural-parametric": {"max_source_images": 0, "multi_view_inference": False, "accepts_alpha": False, "preferred_background": "n/a", "input_format": "none", "paid": False},
+}
+
+
+def provider_capabilities() -> dict:
+    """Capabilities of the *configured* provider, verified from the provider implementations (each reads exactly one image)."""
+    try:
+        name = select_provider().name
+    except RuntimeError:
+        name = os.environ.get("EYE_RECONSTRUCTION_PROVIDER", "unknown")
+    caps = PROVIDER_CAPABILITIES.get(name, {"max_source_images": 1, "multi_view_inference": False, "accepts_alpha": False, "preferred_background": "neutral_gray", "input_format": "unknown", "paid": False})
+    return {"provider": name, **caps}
