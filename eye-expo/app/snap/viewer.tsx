@@ -1,16 +1,18 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { View, Text, StyleSheet, Pressable, Platform, ScrollView } from 'react-native';
 import { useRouter } from 'expo-router';
 import { useSnapStore } from '../../src/lib/useSnapStore';
 import { AiMeshEditor } from '../../src/components/AiMeshEditor';
+import { GeometryPanel } from '../../src/components/GeometryPanel';
 import { ProjectPanel } from '../../src/components/ProjectPanel';
 import { fetchProjectArtifact, isProjectArtifact, openArtifact } from '../../src/lib/artifactClient';
 import { getProject } from '../../src/lib/projectsApi';
 
-function WebGlbViewer({ url, token }: { url: string; token?: string }) {
+function WebGlbViewer({ url, token, overrideSource }: { url: string; token?: string; overrideSource?: string }) {
   const viewerRef = useRef<any>(null);
   const [status, setStatus] = useState('Loading model...');
-  const [modelSource, setModelSource] = useState('');
+  const [baseSource, setModelSource] = useState('');
+  const modelSource = overrideSource || baseSource;
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -92,6 +94,10 @@ export default function ViewerScreen() {
   const modelHistory = useSnapStore((s) => s.modelHistory);
   const modelHistoryIndex = useSnapStore((s) => s.modelHistoryIndex);
   const generatedStlUrl = useSnapStore((s) => s.generatedStlUrl);
+  const [previewUrl, setPreviewUrl] = useState<string | undefined>();
+  const setPreviewBlob = useCallback((blob: Blob | null) => {
+    setPreviewUrl((old) => { if (old) URL.revokeObjectURL(old); return blob ? URL.createObjectURL(blob) : undefined; });
+  }, []);
   const [recovering, setRecovering] = useState(false);
   const [recoveryError, setRecoveryError] = useState<string | null>(null);
   const unavailableReason = modelHistory[modelHistoryIndex]?.unavailableReason;
@@ -117,12 +123,13 @@ export default function ViewerScreen() {
       <Text style={styles.title}>3D Preview</Text>
       <Text style={styles.subtitle}>{generatedModelName || `${targetLabel || 'Object'} model`}</Text>
       <View key={modelUrl || 'unavailable'} style={styles.viewerBox}>
-        {modelUrl && Platform.OS === 'web' ? <WebGlbViewer key={modelUrl} url={modelUrl} token={authToken} /> : <View style={styles.unavailable}><Text style={styles.unavailableText}>{modelUrl ? 'Interactive 3D viewing is available on web.' : 'No model is loaded in this session.'}</Text></View>}
+        {modelUrl && Platform.OS === 'web' ? <WebGlbViewer key={modelUrl} url={modelUrl} token={authToken} overrideSource={previewUrl} /> : <View style={styles.unavailable}><Text style={styles.unavailableText}>{modelUrl ? 'Interactive 3D viewing is available on web.' : 'No model is loaded in this session.'}</Text></View>}
       </View>
       <Text style={styles.label}>{targetLabel || 'Object'} {modelUrl ? '3D model' : 'model not loaded'}</Text>
       <Text style={styles.note}>{modelUrl ? 'Drag to rotate. Pinch or scroll to zoom.' : projectId && authToken ? 'Your generated model is saved with your project. Reload it below — no new AI generation is needed.' : authToken ? 'Open a saved model from My Projects, or return to generation.' : 'Sign in to reopen saved models, or return to generation.'}</Text>
       {unavailableReason ? <Text style={styles.note}>This revision cannot be opened: {unavailableReason}. Use Undo or Reset to return to an available revision.</Text> : null}
       {recoveryError ? <Text accessibilityRole="alert" style={styles.errorNote}>{recoveryError}</Text> : null}
+      {modelUrl ? <GeometryPanel onPreview={setPreviewBlob} /> : null}
       {modelUrl || modelHistory.length ? <AiMeshEditor /> : null}
       <ProjectPanel />
       <View style={styles.actions}>

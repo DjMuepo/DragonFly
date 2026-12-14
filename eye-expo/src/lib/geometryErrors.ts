@@ -18,8 +18,9 @@ export type GeometryErrorInput = {
 export function parseErrorBody(raw: string): { message?: string; code?: string } {
   try {
     const data = JSON.parse(raw);
-    const message = data?.error || (typeof data?.detail === 'string' ? data.detail : undefined);
-    return { message, code: data?.error_code };
+    const detail = data?.detail && typeof data.detail === 'object' ? data.detail : undefined;
+    const message = data?.error || (typeof data?.detail === 'string' ? data.detail : detail?.message);
+    return { message, code: data?.error_code || detail?.code };
   } catch {
     return { message: raw || undefined };
   }
@@ -48,6 +49,14 @@ export function describeGeometryError(input: GeometryErrorInput): GeometryErrorD
         message: 'This account is not authorized for the controlled AI test. No charge was made.',
         recovery: 'none',
       };
+    case 'isolation_uncertain':
+      return {
+        title: 'Could not isolate the object',
+        message: 'The object could not be separated from the background with confidence. Nothing was sent for paid generation. Retake the photo on a plain background, or turn off object isolation and try again.',
+        recovery: 'retry',
+      };
+    case 'crop_invalid':
+      return { title: 'Invalid crop', message: 'The selected crop area is invalid. Adjust it and try again.', recovery: 'retry' };
     case 'daily_quota':
       return {
         title: 'Daily limit reached',

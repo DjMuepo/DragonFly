@@ -93,6 +93,8 @@ type SnapState = {
   geometryIdempotencyKey?: string;
   /** Explicit user request for a NEW paid reconstruction. Never persisted. */
   reconstructionIntent?: 'new';
+  isolationMode: 'off' | 'auto';
+  setIsolationMode: (mode: 'off' | 'auto') => void;
   hasHydrated: boolean;
   sessionChecked: boolean;
 
@@ -210,6 +212,7 @@ const resetState = () => ({
   geometryJobId: undefined,
   geometryIdempotencyKey: undefined,
   reconstructionIntent: undefined,
+  isolationMode: 'off' as const,
   hasHydrated: false,
   sessionChecked: false,
   captureMode: 'single' as CaptureMode,
@@ -322,6 +325,7 @@ export const useSnapStore = create<SnapState>()(persist((set, get) => {
   setVisionClassify: (visionClassify) => set({ visionClassify }),
   setVisionDraft: (visionDraft) => set({ visionDraft }),
   setVisionSegment: (visionSegment) => set({ visionSegment }),
+  setIsolationMode: (isolationMode) => set({ isolationMode }),
   setVisionPreviewUrl: (visionPreviewUrl) => set({ visionPreviewUrl }),
   setVisionReconstruct: (visionReconstruct) => set({ visionReconstruct }),
   setUserProfile: (profile) =>

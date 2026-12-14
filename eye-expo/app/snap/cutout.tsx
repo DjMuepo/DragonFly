@@ -1,5 +1,6 @@
-import { View, Text, Image, Pressable, StyleSheet } from 'react-native';
+import { View, Text, Image, Pressable, StyleSheet, ScrollView } from 'react-native';
 import { useRouter } from 'expo-router';
+import { PhotoCheckPanel } from '../../src/components/PhotoCheckPanel';
 import { useSnapStore } from '../../src/lib/useSnapStore';
 
 export default function CutoutScreen() {
@@ -23,6 +24,7 @@ export default function CutoutScreen() {
       <Text style={styles.title}>Review Photo</Text>
       <Text style={styles.subtitle}>Check that the object is visible and in focus.</Text>
       <Image source={{ uri: heroUri }} style={styles.image} />
+      <ScrollView style={styles.checkScroll}><PhotoCheckPanel uri={heroUri} /></ScrollView>
 
       <View style={styles.actions}>
         <Pressable style={styles.secondaryButton} onPress={() => router.push('/snap/process')}>
@@ -52,6 +54,7 @@ const styles = StyleSheet.create({
   title: { fontSize: 28, fontWeight: '800', textAlign: 'center', marginBottom: 8, color: '#111' },
   subtitle: { textAlign: 'center', color: '#555', marginBottom: 16, fontSize: 15 },
   image: { width: '100%', maxHeight: 320, height: '42%', resizeMode: 'contain', marginBottom: 20, backgroundColor: '#f7f7f7', borderRadius: 8 },
+  checkScroll: { maxHeight: 260 },
   actions: { gap: 10 },
   primaryButton: { backgroundColor: '#18c6d1', paddingVertical: 15, borderRadius: 12, alignItems: 'center' },
   secondaryButton: { backgroundColor: '#5b5f97', paddingVertical: 15, borderRadius: 12, alignItems: 'center' },

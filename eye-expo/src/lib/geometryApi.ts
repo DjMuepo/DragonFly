@@ -111,7 +111,7 @@ function normalize(data: GeometryResponse): GeometryResponse {
   };
 }
 
-function authHeaders(): Record<string, string> {
+export function authHeaders(): Record<string, string> {
   const token = useSnapStore.getState().authToken;
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
@@ -158,7 +158,7 @@ async function postWithRetry(url: string, init: RequestInit): Promise<Response> 
   return retryInterruptedRequest(() => timedFetch(url, init));
 }
 
-async function timedFetch(url: string, options?: RequestInit): Promise<Response> {
+export async function timedFetch(url: string, options?: RequestInit): Promise<Response> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 30000);
   try {
@@ -171,7 +171,7 @@ async function timedFetch(url: string, options?: RequestInit): Promise<Response>
   }
 }
 
-async function waitForGeometryJob(job: GeometryJobResponse, onProgress?: (job: GeometryJobResponse) => void): Promise<GeometryResponse> {
+export async function waitForGeometryJob(job: GeometryJobResponse, onProgress?: (job: GeometryJobResponse) => void): Promise<GeometryResponse> {
   let current = job;
   for (let attempt = 0; attempt < 720; attempt += 1) {
     onProgress?.(current);
@@ -208,6 +208,7 @@ export async function generateGeometryFromImage(params: { imageUri?: string; lab
   form.append('label', label);
   form.append('confidence', String(params.confidence ?? 0.7));
   form.append('quality_mode', params.qualityMode ?? 'STANDARD');
+  if (useSnapStore.getState().isolationMode === 'auto') form.append('isolation', 'auto');
   if (typeof window !== 'undefined') {
     const imageRes = await fetch(params.imageUri);
     if (!imageRes.ok) throw new Error('Could not read the selected photo. Select it again and retry.');
