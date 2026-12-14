@@ -12,12 +12,20 @@ export type ComponentInfo = {
   id: string; category: string; reasons: string[]; faces: number; vertices: number; area_share?: number; relative_size?: number;
   surface_area?: number; separation?: number | null; watertight?: boolean; bbox?: { min: number[]; max: number[] };
 };
+export type AxisFrame = { convention: 'y_up' | 'legacy_z_up'; up_axis: 'y' | 'z'; width_axis: string; depth_axis: string; height_axis: string };
+export type LabelledDimensions = { width: number; height: number; depth: number };
 export type GeometryAnalysis = {
   revision_id: string; revision_seq: number;
-  summary: { component_count: number; vertices: number; faces: number; scale_status: string; integrity: Record<string, any>; dimensions_mm?: Record<string, number> };
+  summary: { component_count: number; vertices: number; faces: number; scale_status: string; integrity: Record<string, any>; dimensions_mm?: Record<string, number> | null; labelled_extents?: LabelledDimensions; labelled_dimensions_mm?: LabelledDimensions | null; axis_frame?: AxisFrame };
   components: ComponentInfo[]; components_truncated?: boolean; recommended_remove_ids: string[]; recommendations: { kind: string; reason: string }[];
   orientation: { status: 'upright' | 'rotation_suggested' | 'ambiguous'; suggested_up: string; current_up: string; reason: string; requires_confirmation: boolean };
   up_axis_confirmed?: string | null;
+  axis_frame: AxisFrame;
+};
+export type DimensionChange = { unit: string; before: LabelledDimensions; after: LabelledDimensions; relative_change: LabelledDimensions; changed: boolean; warning: string | null };
+export type CleanupPlan = {
+  revision_id: string; action: 'remove' | 'keep'; removed_component_ids: string[]; removed_faces: number; removed_face_share: number; kept_faces: number;
+  requires_large_removal_confirmation: boolean; dimension_change: DimensionChange; scale_status: string; axis_frame: AxisFrame; original_recoverable: boolean;
 };
 export type QualityReport = {
   reconstruction_confidence: string; next_actions: string[];
@@ -39,6 +47,23 @@ export async function checkPhoto(source: Blob | { uri: string }, signal?: AbortS
   return (await res.json()) as PhotoCheck;
 }
 
+export type IsolationPreview = {
+  ok: boolean;
+  isolation: { mode: string; segmentation_status: string; crop_segmentation_status?: string; reasons: string[]; crop_box: number[] | null; mask_applied: boolean; output_dimensions: [number, number]; original_preserved: boolean };
+  preview_png_base64: string; submission_bytes: number; original_preserved: boolean; note: string; processing_ms: number;
+};
+
+/** Exactly what a confirmed isolation would send to the provider. Never starts a job or calls a provider. */
+export async function previewIsolation(source: Blob | { uri: string }, options: { cropBox?: [number, number, number, number]; maskBackground?: boolean }, signal?: AbortSignal): Promise<IsolationPreview> {
+  const form = new FormData();
+  if (typeof Blob !== 'undefined' && source instanceof Blob) form.append('image', source, 'photo.jpg');
+  else form.append('image', { uri: (source as { uri: string }).uri, name: 'photo.jpg', type: 'image/jpeg' } as any);
+  if (options.cropBox) form.append('crop_box', options.cropBox.map((v) => v.toFixed(4)).join(','));
+  if (options.maskBackground) form.append('mask_background', 'true');
+  const res = await parse(await fetch(`${getGeometryApiBase()}/v1/geometry/isolation-preview`, { method: 'POST', headers: authHeaders(), body: form, signal }));
+  return (await res.json()) as IsolationPreview;
+}
+
 export async function fetchAnalysis(modelUrl: string, signal?: AbortSignal): Promise<GeometryAnalysis> {
   const res = await parse(await fetch(`${modelPath(modelUrl)}/analysis`, { headers: authHeaders(), signal }));
   return (await res.json()) as GeometryAnalysis;
@@ -49,13 +74,28 @@ export async function fetchQualityReport(modelUrl: string, signal?: AbortSignal)
   return (await res.json()) as QualityReport;
 }
 
-export async function fetchSelectionPreview(modelUrl: string, selection: { highlight?: string[]; remove?: string[]; flagged?: boolean }, signal?: AbortSignal): Promise<Blob> {
+export type PreviewSelection = { highlight?: string[]; remove?: string[]; keep?: string[]; flagged?: boolean; mode?: 'overlay' | 'result' };
+
+/** Overlay: yellow = selected, red = pending removal, orange = flagged. Result: only what would remain after cleanup. Never persisted. */
+export async function fetchSelectionPreview(modelUrl: string, selection: PreviewSelection, signal?: AbortSignal): Promise<Blob> {
   const params = new URLSearchParams();
   if (selection.highlight?.length) params.set('highlight', selection.highlight.join(','));
   if (selection.remove?.length) params.set('remove', selection.remove.join(','));
+  if (selection.keep?.length) params.set('keep', selection.keep.join(','));
   if (selection.flagged) params.set('flagged', 'true');
+  if (selection.mode) params.set('mode', selection.mode);
   const res = await parse(await fetch(`${modelPath(modelUrl)}/components/preview.glb?${params}`, { headers: authHeaders(), signal }));
   return res.blob();
+}
+
+/** Dry run: what a cleanup would remove and whether the measured overall size changes. Nothing is written. */
+export async function fetchCleanupPlan(modelUrl: string, selection: { remove?: string[]; keep?: string[]; recommended?: boolean }, signal?: AbortSignal): Promise<CleanupPlan> {
+  const params = new URLSearchParams();
+  if (selection.remove?.length) params.set('remove', selection.remove.join(','));
+  if (selection.keep?.length) params.set('keep', selection.keep.join(','));
+  if (selection.recommended) params.set('recommended', 'true');
+  const res = await parse(await fetch(`${modelPath(modelUrl)}/components/plan?${params}`, { headers: authHeaders(), signal }));
+  return (await res.json()) as CleanupPlan;
 }
 
 async function postJob(path: string, body: Record<string, unknown>): Promise<GeometryResponse> {

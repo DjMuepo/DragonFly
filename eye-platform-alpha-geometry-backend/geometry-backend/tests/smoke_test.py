@@ -15,5 +15,7 @@ assert path.with_suffix('.stl').exists()
 mesh = trimesh.load(path, force='mesh')
 assert mesh.is_watertight
 assert max(abs(float(value)) for value in mesh.bounding_box.centroid) < 0.001
-assert round(float(mesh.extents[2])) == 100
+assert round(float(mesh.extents[1])) == 100, 'procedural output is glTF Y-up: height is Y'
+stl = trimesh.load(path.with_suffix('.stl'), force='mesh')
+assert round(float(stl.extents[2])) == 100, 'STL is written Z-up for slicers'
 print({'model': name, 'bytes': path.stat().st_size, 'extents_mm': mesh.extents.tolist()})

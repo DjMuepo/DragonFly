@@ -47,6 +47,8 @@ export type ModelRevision = {
     dimensions_model_units: { width: number; depth: number; height: number } | null;
     minimum_feature_thickness_mm: number | null;
     minimum_feature_thickness_status: 'not_measured' | 'measured';
+    axis_convention?: 'y_up' | 'legacy_z_up';
+    up_axis?: 'y' | 'z';
     warnings: string[];
   };
 };
@@ -93,8 +95,13 @@ type SnapState = {
   geometryIdempotencyKey?: string;
   /** Explicit user request for a NEW paid reconstruction. Never persisted. */
   reconstructionIntent?: 'new';
-  isolationMode: 'off' | 'auto';
-  setIsolationMode: (mode: 'off' | 'auto') => void;
+  /** off: send the photo as-is. auto: heuristic outline must be confident. confirmed: the user reviewed a crop/mask preview. */
+  isolationMode: 'off' | 'auto' | 'confirmed';
+  /** Normalised [left, top, right, bottom] in 0..1 of the original photo. Only used with isolationMode 'confirmed'. */
+  isolationCropBox?: [number, number, number, number];
+  isolationMaskBackground: boolean;
+  setIsolationMode: (mode: 'off' | 'auto' | 'confirmed') => void;
+  setIsolationSelection: (cropBox?: [number, number, number, number], maskBackground?: boolean) => void;
   hasHydrated: boolean;
   sessionChecked: boolean;
 
@@ -213,6 +220,8 @@ const resetState = () => ({
   geometryIdempotencyKey: undefined,
   reconstructionIntent: undefined,
   isolationMode: 'off' as const,
+  isolationCropBox: undefined,
+  isolationMaskBackground: false,
   hasHydrated: false,
   sessionChecked: false,
   captureMode: 'single' as CaptureMode,
@@ -255,7 +264,7 @@ export const useSnapStore = create<SnapState>()(persist((set, get) => {
   authToken: undefined,
   currentUser: undefined,
 
-  setHeroUri: (heroUri) => set({ heroUri, generatedModelUrl: undefined, generatedModelName: undefined, generatedStlUrl: undefined, generatedProviderKind: undefined, reconstructionQuality: undefined, preprocessingReport: undefined, hiddenSurfaceUncertainty: undefined, reconstructionWarnings: [], modelDownloadUrl: undefined, modelHistory: [], modelHistoryIndex: -1, projectId: undefined, projectName: undefined, projectSyncError: undefined, geometryJobId: undefined, geometryIdempotencyKey: undefined, reconstructionIntent: undefined }),
+  setHeroUri: (heroUri) => set({ heroUri, isolationMode: 'off', isolationCropBox: undefined, isolationMaskBackground: false, generatedModelUrl: undefined, generatedModelName: undefined, generatedStlUrl: undefined, generatedProviderKind: undefined, reconstructionQuality: undefined, preprocessingReport: undefined, hiddenSurfaceUncertainty: undefined, reconstructionWarnings: [], modelDownloadUrl: undefined, modelHistory: [], modelHistoryIndex: -1, projectId: undefined, projectName: undefined, projectSyncError: undefined, geometryJobId: undefined, geometryIdempotencyKey: undefined, reconstructionIntent: undefined }),
   setCutoutUri: (cutoutUri) => set({ cutoutUri }),
   setTargetLabel: (targetLabel) => set({ targetLabel }),
   addCaptured: (image) => set((state) => ({ captured: [...state.captured, image] })),
@@ -325,7 +334,8 @@ export const useSnapStore = create<SnapState>()(persist((set, get) => {
   setVisionClassify: (visionClassify) => set({ visionClassify }),
   setVisionDraft: (visionDraft) => set({ visionDraft }),
   setVisionSegment: (visionSegment) => set({ visionSegment }),
-  setIsolationMode: (isolationMode) => set({ isolationMode }),
+  setIsolationMode: (isolationMode) => set(isolationMode === 'confirmed' ? { isolationMode } : { isolationMode, isolationCropBox: undefined }),
+  setIsolationSelection: (isolationCropBox, isolationMaskBackground = false) => set({ isolationCropBox, isolationMaskBackground }),
   setVisionPreviewUrl: (visionPreviewUrl) => set({ visionPreviewUrl }),
   setVisionReconstruct: (visionReconstruct) => set({ visionReconstruct }),
   setUserProfile: (profile) =>

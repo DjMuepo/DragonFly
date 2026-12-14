@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from .axes import Y_UP
 from .mesh_factory import export_glb, export_trimesh, infer_preset
 from .mesh_editing import validate_for_print
 from .reconstruction_debug import assess_reconstruction, save_debug_record
@@ -173,7 +174,7 @@ class TripoSRProvider:
         image = resize_foreground(remove_background(Image.open(request.image_path).convert("RGB"), new_session()), 0.85)
         scene_codes = model(image, device=device)
         mesh = model.extract_mesh(scene_codes, has_vertex_color=False, resolution=256 if device == "cuda" else 128)[0]
-        model_name, model_path = export_trimesh(mesh, request.label, models_dir)
+        model_name, model_path = export_trimesh(mesh, request.label, models_dir, stl_frame=Y_UP)
         return ReconstructionOutput(
             engine=self.name,
             model_name=model_name,
@@ -251,7 +252,7 @@ class DPTDepthMeshProvider:
                 ((current, current + face_count, following), (following, current + face_count, following + face_count))
             )
         mesh = trimesh.Trimesh(vertices=vertices, faces=front_faces + back_faces + side_faces, process=True)
-        model_name, model_path = export_trimesh(mesh, request.label, models_dir)
+        model_name, model_path = export_trimesh(mesh, request.label, models_dir, stl_frame=Y_UP)
         return ReconstructionOutput(
             engine=self.name,
             model_name=model_name,
@@ -361,8 +362,8 @@ class ReplicateGPUProvider:
             mesh = loaded
         local_path.unlink(missing_ok=True)
 
-        model_name, model_path = export_trimesh(mesh, request.label, models_dir)
-        validation = validate_for_print(mesh, "unknown")
+        model_name, model_path = export_trimesh(mesh, request.label, models_dir, stl_frame=Y_UP)
+        validation = validate_for_print(mesh, "unknown", Y_UP)
         reconstruction_quality = assess_reconstruction(mesh, geometry_object_count=geometry_object_count)
         _log_provider_event(request, "mesh_exported", prediction_id=prediction_id, model_name=model_name, glb_bytes=model_path.stat().st_size, stl_bytes=model_path.with_suffix(".stl").stat().st_size, watertight=validation["watertight"], reconstruction_quality=reconstruction_quality, status="ok")
         return ReconstructionOutput(

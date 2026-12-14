@@ -205,12 +205,17 @@ def parse_crop_box(value: str | None) -> tuple[float, float, float, float] | Non
     return tuple(parts)  # type: ignore[return-value]
 
 
-def isolate_for_submission(content: bytes, mode: str, crop_box: tuple[float, float, float, float] | None, alpha: bool = False) -> tuple[bytes, dict]:
-    """Produce the single image sent to a provider. `mode`: 'auto' needs a confident mask, 'confirmed' trusts the user's crop."""
+def isolate_for_submission(content: bytes, mode: str, crop_box: tuple[float, float, float, float] | None, alpha: bool = False, mask_background: bool = False) -> tuple[bytes, dict]:
+    """Produce the single image sent to a provider.
+
+    ``mode``: 'auto' needs a confident mask; 'confirmed' trusts the user's crop. With a user crop, ``mask_background``
+    re-runs the lightweight segmentation *inside the crop* and neutralises the background only when that succeeds;
+    otherwise the plain crop is used and ``mask_applied`` is False. The original bytes are never modified.
+    """
     image = open_oriented(content)
     width, height = image.size
     seg = segment(image)
-    report = {"mode": mode, "segmentation_status": seg["status"], "reasons": seg.get("reasons", []), "background": "transparent" if alpha else "neutral_gray", "crop_box": list(crop_box) if crop_box else None, "original_preserved": True}
+    report = {"mode": mode, "segmentation_status": seg["status"], "reasons": list(seg.get("reasons", [])), "background": "transparent" if alpha else "neutral_gray", "crop_box": list(crop_box) if crop_box else None, "original_preserved": True}
     if mode == "auto" and seg["status"] != "ok":
         raise IsolationError("The object outline is uncertain: " + " ".join(seg.get("reasons") or ["no outline found"]) + " Review the preview and confirm a crop.", "isolation_uncertain")
     if mode == "confirmed" and crop_box is None and seg["status"] == "failed":
@@ -222,9 +227,18 @@ def isolate_for_submission(content: bytes, mode: str, crop_box: tuple[float, flo
     if right - left < 64 or bottom - top < 64:
         raise IsolationError("The selected area is too small to reconstruct.", "crop_invalid")
     cropped = image.crop((left, top, right, bottom))
-    use_mask = seg.get("mask") is not None and seg["status"] in {"ok", "uncertain"} and (mode == "auto" or crop_box is None)
-    if use_mask:
-        mask = Image.fromarray((seg["mask"] * 255).astype(np.uint8)).resize(image.size, Image.Resampling.BILINEAR).crop((left, top, right, bottom)).filter(ImageFilter.GaussianBlur(1.0))
+    mask_image: Image.Image | None = None
+    if crop_box is None and seg.get("mask") is not None and seg["status"] in {"ok", "uncertain"}:
+        mask_image = Image.fromarray((seg["mask"] * 255).astype(np.uint8)).resize(image.size, Image.Resampling.BILINEAR).crop((left, top, right, bottom))
+    elif crop_box is not None and mask_background:
+        inner = segment(cropped)
+        report["crop_segmentation_status"] = inner["status"]
+        if inner.get("mask") is not None and inner["status"] in {"ok", "uncertain"}:
+            mask_image = Image.fromarray((inner["mask"] * 255).astype(np.uint8)).resize(cropped.size, Image.Resampling.BILINEAR)
+        else:
+            report["reasons"] = list(inner.get("reasons", [])) or ["The background inside the crop could not be separated; the plain crop is used."]
+    if mask_image is not None:
+        mask = mask_image.filter(ImageFilter.GaussianBlur(1.0))
         if alpha:
             out = cropped.convert("RGBA"); out.putalpha(mask)
         else:
@@ -240,3 +254,12 @@ def isolate_for_submission(content: bytes, mode: str, crop_box: tuple[float, flo
         out.save(buffer, "JPEG", quality=90)
     report["output_dimensions"] = list(out.size)
     return buffer.getvalue(), report
+
+
+def submission_preview_png(submission: bytes, edge: int = 320) -> bytes:
+    """Downscaled PNG of exactly what would be sent to the provider, for user confirmation."""
+    with Image.open(BytesIO(submission)) as opened:
+        preview = _downscale(opened.convert("RGB"), edge)
+    buffer = BytesIO()
+    preview.save(buffer, "PNG")
+    return buffer.getvalue()

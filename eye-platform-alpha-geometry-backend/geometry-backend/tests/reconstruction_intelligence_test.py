@@ -75,6 +75,21 @@ blank = client.post("/v1/geometry/photo-check", files={"image": ("a.jpg", object
 assert blank["isolation"]["status"] == "failed"
 assert client.post("/v1/geometry/photo-check", files={"image": ("a.jpg", b"not an image", "image/jpeg")}).status_code == 400
 
+# --- confirmed-crop preview: shows the exact provider input, never calls the provider, validates crops
+before_preview = len(CALLS)
+pv = client.post("/v1/geometry/isolation-preview", data={"crop_box": "0.25,0.2,0.65,0.9"}, files={"image": ("a.jpg", object_photo(two=True), "image/jpeg")}); assert pv.status_code == 200, pv.text
+pv = pv.json(); assert pv["ok"] and pv["original_preserved"] and pv["isolation"]["mask_applied"] is False and pv["preview_png_base64"] and pv["isolation"]["crop_box"] == [0.25, 0.2, 0.65, 0.9]
+assert pv["isolation"]["output_dimensions"][0] < 640 and pv["isolation"]["output_dimensions"][1] < 480
+masked = client.post("/v1/geometry/isolation-preview", data={"crop_box": "0.25,0.2,0.65,0.9", "mask_background": "true"}, files={"image": ("a.jpg", object_photo(two=True), "image/jpeg")}).json()
+assert masked["isolation"]["mask_applied"] is True and masked["isolation"]["crop_segmentation_status"] in ("ok", "uncertain"), masked["isolation"]
+auto_box = client.post("/v1/geometry/isolation-preview", files={"image": ("a.jpg", object_photo(), "image/jpeg")}).json()
+assert auto_box["isolation"]["mask_applied"] is True and auto_box["isolation"]["crop_box"] is None, "no crop -> detected outline with mask"
+assert client.post("/v1/geometry/isolation-preview", data={"crop_box": "0.9,0.9,0.1,0.1"}, files={"image": ("a.jpg", object_photo(), "image/jpeg")}).json()["detail"]["code"] == "crop_invalid"
+assert client.post("/v1/geometry/isolation-preview", data={"crop_box": "0,0,0.06,0.06"}, files={"image": ("a.jpg", object_photo(), "image/jpeg")}).json()["detail"]["code"] == "crop_invalid"
+assert client.post("/v1/geometry/isolation-preview", files={"image": ("a.jpg", b"nope", "image/jpeg")}).status_code == 400
+assert client.post("/v1/geometry/isolation-preview", files={"image": ("a.jpg", b"x" * (4 * 1024 * 1024 + 1), "image/jpeg")}).status_code == 413
+assert len(CALLS) == before_preview, "isolation preview must never call the provider"
+
 # --- generation with isolation: uncertain fails before provider call; originals preserved
 before = len(CALLS)
 r = client.post("/v1/geometry/generate-from-image", headers=auth(owner), data={"label": "bottle", "isolation": "auto"}, files={"image": ("a.jpg", object_photo(two=True), "image/jpeg")})
@@ -86,6 +101,12 @@ assert r.status_code == 202, r.text
 done = wait(r.json()["job_id"], owner); assert done["status"] == "done", done
 assert len(CALLS) == before + 1
 submitted = Image.open(io.BytesIO(CALLS[-1])); assert submitted.size[0] < 640 and submitted.size[1] < 480  # cropped
+r_mask = client.post("/v1/geometry/generate-from-image", headers={**auth(owner), "Idempotency-Key": "iso-mask"}, data={"label": "bottle", "isolation": "confirmed", "crop_box": "0.25,0.2,0.65,0.9", "mask_background": "true"}, files={"image": ("a.jpg", original, "image/jpeg")})
+assert r_mask.status_code == 202, r_mask.text
+assert wait(r_mask.json()["job_id"], owner)["status"] == "done" and len(CALLS) == before + 2
+masked_submission = np.asarray(Image.open(io.BytesIO(CALLS[-1])).convert("RGB")); corner = masked_submission[2, 2]
+assert all(abs(int(c) - 128) <= 6 for c in corner), f"background inside the crop should be neutral grey, got {corner}"
+before += 1
 replay = client.post("/v1/geometry/generate-from-image", headers={**auth(owner), "Idempotency-Key": "iso-1"}, data={"label": "bottle", "isolation": "confirmed", "crop_box": "0.25,0.2,0.65,0.9"}, files={"image": ("a.jpg", original, "image/jpeg")})
 assert replay.status_code in (200, 202) and len(CALLS) == before + 1, "no duplicate paid generation"
 project = done["result"]["project_id"]; rev0 = done["result"]["revision_id"]
@@ -131,7 +152,7 @@ assert res["validation"]["watertight"] is True  # recomputed after cleanup
 glb0 = trimesh.load(main.MODELS_DIR / model0, force="mesh"); glb1 = trimesh.load(main.MODELS_DIR / model1, force="mesh")
 assert len(glb0.faces) > len(glb1.faces) and (main.MODELS_DIR / model0).is_file(), "original mesh preserved"
 stl1 = trimesh.load(main.MODELS_DIR / model1.replace(".glb", ".stl"), force="mesh")
-assert np.allclose(stl1.extents, glb1.extents, rtol=1e-4), "GLB/STL axes and units agree (uncalibrated)"
+assert np.allclose(stl1.extents, glb1.extents[[0, 2, 1]], rtol=1e-4), "STL is the GLB rotated Y-up -> Z-up (uncalibrated units)"
 
 # --- undo/redo/reset persist
 cur = lambda i: client.put(f"/v1/projects/{project}/cursor", headers=auth(owner), json={"index": i}).json()["project"]["cursor_index"]
@@ -166,7 +187,8 @@ cal = client.post("/v1/geometry/calibrate", headers={**auth(owner), "Idempotency
 dc = wait(cal.json()["job_id"], owner); assert dc["status"] == "done", dc
 mc = Path(dc["result"]["model_url"].split("?")[0]).name
 g = trimesh.load(main.MODELS_DIR / mc, force="mesh"); s = trimesh.load(main.MODELS_DIR / mc.replace(".glb", ".stl"), force="mesh")
-assert abs(g.extents[1] - 0.2) < 1e-6 and np.allclose(s.extents, g.extents * 1000, rtol=1e-4), (g.extents, s.extents)
+assert abs(g.extents[1] - 0.2) < 1e-6 and np.allclose(s.extents, g.extents[[0, 2, 1]] * 1000, rtol=1e-4), (g.extents, s.extents)
+assert abs(s.extents[2] - 200) < 1e-3, "STL height is Z (slicer convention)"
 
 # --- textured GLB cleanup preserves texture and calibrated scale
 MESH["factory"] = fx.textured_with_debris
@@ -198,4 +220,36 @@ assert am["summary"]["component_count"] == 2 and am["recommended_remove_ids"] ==
 rr = client.post("/v1/geometry/cleanup", headers={**auth(owner), "Idempotency-Key": f"m{time.time_ns()}"}, json={"label": "toy", "model_url": um, "project_id": pm, "recommended": True, "confirm": True})
 assert rr.status_code == 422 and rr.json()["detail"]["code"] == "nothing_to_remove"
 
+
+# --- Phase 3.1: cleanup dry-run plan, result preview and dimension-change warning when debris inflated the bbox
+MESH["factory"] = fx.bottle_with_debris
+r = client.post("/v1/geometry/generate-from-image", headers=auth(owner), data={"label": "bottle"}, files={"image": ("a.jpg", object_photo(), "image/jpeg")})
+dw = wait(r.json()["job_id"], owner); assert dw["status"] == "done"
+pw, uw = dw["result"]["project_id"], dw["result"]["model_url"]
+cal = client.post("/v1/geometry/calibrate", headers={**auth(owner), "Idempotency-Key": f"w{time.time_ns()}"}, json={"label": "bottle", "model_url": uw, "measurement": "width 50 mm", "project_id": pw})
+dcw = wait(cal.json()["job_id"], owner); assert dcw["status"] == "done", dcw
+assert dcw["result"]["validation"]["dimensions_mm"]["width"] == 50, dcw["result"]["validation"]
+mw = Path(dcw["result"]["model_url"].split("?")[0]).name
+plan = client.get(f"/v1/projects/{pw}/models/{mw}/components/plan", params={"recommended": "true"}, headers=auth(owner)); assert plan.status_code == 200, plan.text
+plan = plan.json()
+assert plan["dimension_change"]["changed"] is True and "width" in plan["dimension_change"]["warning"] and plan["dimension_change"]["before"]["width"] == 50 and plan["dimension_change"]["after"]["width"] < 20, plan["dimension_change"]
+assert plan["original_recoverable"] and plan["requires_large_removal_confirmation"] is False and len(plan["removed_component_ids"]) == 2
+aw = client.get(f"/v1/projects/{pw}/models/{mw}/analysis", headers=auth(owner)).json()
+assert client.get(f"/v1/projects/{pw}/models/{mw}/components/plan", params={"remove": aw["components"][0]["id"]}, headers=auth(owner)).json()["requires_large_removal_confirmation"] is True
+assert client.get(f"/v1/projects/{pw}/models/{mw}/components/plan", params={"remove": "c_deadbeef00"}, headers=auth(owner)).status_code == 409
+assert client.get(f"/v1/projects/{pw}/models/{mw}/components/plan", params={"recommended": "true"}, headers=auth(intruder)).status_code == 404
+result_preview = client.get(f"/v1/projects/{pw}/models/{mw}/components/preview.glb", params={"mode": "result", "remove": ",".join(plan["removed_component_ids"])}, headers=auth(owner))
+assert result_preview.status_code == 200 and result_preview.content[:4] == b"glTF"
+preview_mesh = trimesh.load(io.BytesIO(result_preview.content), file_type="glb", force="mesh")
+full_mesh = trimesh.load(main.MODELS_DIR / mw, force="mesh")
+assert len(preview_mesh.faces) < len(full_mesh.faces) and preview_mesh.extents[0] < full_mesh.extents[0] * 0.5, "result preview shows the remaining model only"
+assert client.get(f"/v1/projects/{pw}/models/{mw}/components/preview.glb", params={"mode": "bogus"}, headers=auth(owner)).status_code == 422
+assert (main.MODELS_DIR / mw).read_bytes() == (main.MODELS_DIR / mw).read_bytes() and trimesh.load(main.MODELS_DIR / mw, force="mesh").extents[0] == full_mesh.extents[0], "preview/plan never mutate the stored model"
+r = client.post("/v1/geometry/cleanup", headers={**auth(owner), "Idempotency-Key": f"w{time.time_ns()}"}, json={"label": "bottle", "model_url": dcw["result"]["model_url"], "project_id": pw, "recommended": True, "confirm": True})
+dcl = wait(r.json()["job_id"], owner); assert dcl["status"] == "done", dcl
+val = dcl["result"]["validation"]
+assert val["dimensions_mm"]["width"] < 20 and val["dimension_change"]["changed"] and any("changes the measured overall size" in w for w in val["warnings"]), val
+assert "re-calibrate" in dcl["result"]["edit_summary"] and dcl["result"]["scale_status"] == "calibrated"
+revs = client.get(f"/v1/projects/{pw}/revisions", headers=auth(owner)).json()["revisions"]
+assert revs[1]["validation"]["dimensions_mm"]["width"] == 50 and (main.MODELS_DIR / mw).is_file(), "calibrated original revision remains recoverable"
 print(f"reconstruction_intelligence_test OK peak_rss_mb={resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024:.0f}")

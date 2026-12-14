@@ -8,7 +8,7 @@ import { useSnapStore } from '../lib/useSnapStore';
 const EXAMPLES = [
   'Make it 20% larger',
   'Make it 100 mm tall',
-  'Rotate 90 degrees around z',
+  'Rotate 90 degrees',
   'Add a 5 mm base',
   'Make it blue',
 ];
@@ -96,12 +96,17 @@ export function AiMeshEditor() {
           {revision?.scaleStatus === 'calibrated' ? 'Calibrated physical dimensions' : 'Estimated proportions — physical scale unknown'}
         </Text>
         {revision?.validation?.dimensions_mm ? (
-          <Text style={styles.validationText}>W {revision.validation.dimensions_mm.width} × D {revision.validation.dimensions_mm.depth} × H {revision.validation.dimensions_mm.height} mm</Text>
+          <Text style={styles.validationText} testID="editor-dimensions">W {revision.validation.dimensions_mm.width} × D {revision.validation.dimensions_mm.depth} × H {revision.validation.dimensions_mm.height} mm</Text>
         ) : revision?.validation?.dimensions_model_units ? (
-          <Text style={styles.validationText}>Model-unit bounds: W {revision.validation.dimensions_model_units.width} × D {revision.validation.dimensions_model_units.depth} × H {revision.validation.dimensions_model_units.height}</Text>
+          <Text style={styles.validationText} testID="editor-dimensions">Model-unit bounds: W {revision.validation.dimensions_model_units.width} × D {revision.validation.dimensions_model_units.depth} × H {revision.validation.dimensions_model_units.height}</Text>
         ) : null}
-        <TextInput style={styles.measurementInput} value={measurement} onChangeText={setMeasurement} placeholder="This bottle is 180 mm tall" placeholderTextColor="#7c8499" editable={!busy} returnKeyType="done" onSubmitEditing={() => void calibrate()} accessibilityLabel="Known physical dimension" />
-        <Pressable style={[styles.calibrateButton, (busy || !measurement.trim()) && styles.disabled]} onPress={() => void calibrate()} disabled={busy || !measurement.trim()}><Text style={styles.calibrateText}>Calibrate Model</Text></Pressable>
+        {revision?.validation?.axis_convention === 'legacy_z_up' ? (
+          <Text style={styles.warning} testID="editor-legacy-axes">Legacy axes: this model was calibrated with Z as height. Height/width/depth commands keep that convention until you standardize the axes in Geometry check.</Text>
+        ) : revision?.validation?.axis_convention === 'y_up' ? (
+          <Text style={styles.axisNote} testID="editor-axes">Height is the viewer's up direction (Y). STL exports are Z-up millimetres for slicers.</Text>
+        ) : null}
+        <TextInput style={styles.measurementInput} value={measurement} onChangeText={setMeasurement} placeholder="This bottle is 180 mm tall" placeholderTextColor="#7c8499" editable={!busy} returnKeyType="done" onSubmitEditing={() => void calibrate()} accessibilityLabel="Known physical dimension" testID="editor-measurement" />
+        <Pressable style={[styles.calibrateButton, (busy || !measurement.trim()) && styles.disabled]} onPress={() => void calibrate()} disabled={busy || !measurement.trim()} testID="editor-calibrate"><Text style={styles.calibrateText}>Calibrate Model</Text></Pressable>
       </View>
       <TextInput
         style={styles.input}
@@ -121,6 +126,7 @@ export function AiMeshEditor() {
           }
         }}
         accessibilityLabel="Editing instruction"
+        testID="editor-prompt"
       />
       <View style={styles.examples}>
         {EXAMPLES.map((example) => (
@@ -129,15 +135,15 @@ export function AiMeshEditor() {
           </Pressable>
         ))}
       </View>
-      <Pressable style={[styles.apply, (busy || !prompt.trim()) && styles.disabled]} onPress={() => void applyEdit()} disabled={busy || !prompt.trim()}>
+      <Pressable style={[styles.apply, (busy || !prompt.trim()) && styles.disabled]} onPress={() => void applyEdit()} disabled={busy || !prompt.trim()} testID="editor-apply">
         {busy ? <ActivityIndicator color="#071519" /> : <Text style={styles.applyText}>Apply Edit</Text>}
       </Pressable>
       <View style={styles.history}>
-        <Pressable style={[styles.historyButton, modelHistoryIndex <= 0 && styles.disabled]} onPress={undoModelEdit} disabled={modelHistoryIndex <= 0}><Text style={styles.historyText}>Undo</Text></Pressable>
-        <Pressable style={[styles.historyButton, modelHistoryIndex >= modelHistory.length - 1 && styles.disabled]} onPress={redoModelEdit} disabled={modelHistoryIndex >= modelHistory.length - 1}><Text style={styles.historyText}>Redo</Text></Pressable>
-        <Pressable style={[styles.historyButton, modelHistoryIndex <= 0 && styles.disabled]} onPress={resetModelEdits} disabled={modelHistoryIndex <= 0}><Text style={styles.historyText}>Reset</Text></Pressable>
+        <Pressable style={[styles.historyButton, modelHistoryIndex <= 0 && styles.disabled]} onPress={undoModelEdit} disabled={modelHistoryIndex <= 0} testID="editor-undo"><Text style={styles.historyText}>Undo</Text></Pressable>
+        <Pressable style={[styles.historyButton, modelHistoryIndex >= modelHistory.length - 1 && styles.disabled]} onPress={redoModelEdit} disabled={modelHistoryIndex >= modelHistory.length - 1} testID="editor-redo"><Text style={styles.historyText}>Redo</Text></Pressable>
+        <Pressable style={[styles.historyButton, modelHistoryIndex <= 0 && styles.disabled]} onPress={resetModelEdits} disabled={modelHistoryIndex <= 0} testID="editor-reset"><Text style={styles.historyText}>Reset</Text></Pressable>
       </View>
-      {message ? <Text style={styles.message}>{message}</Text> : null}
+      {message ? <Text style={styles.message} testID="editor-message">{message}</Text> : null}
       {revision?.validation ? (
         <View style={styles.validation}>
           <Text style={styles.validationTitle}>Print validation</Text>
@@ -149,8 +155,8 @@ export function AiMeshEditor() {
       ) : null}
       <Text style={styles.capability}>Deterministic features include through-holes, hollowing, cuts, handles and bases. Fillets, chamfers and threads are not implemented.</Text>
       <View style={styles.exports}>
-        <Pressable style={styles.exportButton} onPress={() => void openExport(revision?.url || generatedModelUrl)}><Text style={styles.exportText}>Export GLB</Text></Pressable>
-        {revision?.stlUrl ? <Pressable style={styles.exportButton} onPress={() => void openExport(revision.stlUrl)}><Text style={styles.exportText}>Export STL</Text></Pressable> : null}
+        <Pressable style={styles.exportButton} onPress={() => void openExport(revision?.url || generatedModelUrl)} testID="editor-export-glb"><Text style={styles.exportText}>Export GLB</Text></Pressable>
+        {revision?.stlUrl ? <Pressable style={styles.exportButton} onPress={() => void openExport(revision.stlUrl)} testID="editor-export-stl"><Text style={styles.exportText}>Export STL</Text></Pressable> : null}
       </View>
     </View>
   );
@@ -182,6 +188,7 @@ const styles = StyleSheet.create({
   validationTitle: { color: '#fff', fontWeight: '900', marginBottom: 4 },
   validationText: { color: '#d9e2f7', marginTop: 2 },
   warning: { color: '#ffcf70', marginTop: 5 },
+  axisNote: { color: '#9ba7c5', marginTop: 5, fontSize: 12, lineHeight: 17 },
   capability: { color: '#9ba7c5', textAlign: 'center', fontSize: 12, lineHeight: 17, marginTop: 12 },
   exports: { flexDirection: 'row', gap: 8, marginTop: 12 },
   exportButton: { flex: 1, minHeight: 46, borderRadius: 8, backgroundColor: '#5b5f97', alignItems: 'center', justifyContent: 'center' },

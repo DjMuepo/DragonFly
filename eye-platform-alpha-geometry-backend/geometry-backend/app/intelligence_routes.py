@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 
 import numpy as np
 import trimesh
-from fastapi import BackgroundTasks, Depends, File, Header, HTTPException, Request, UploadFile
+from fastapi import BackgroundTasks, Depends, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
@@ -25,7 +25,7 @@ from . import image_intelligence as ii
 from . import orientation as ori
 from .mesh_editing import validate_for_print
 from .mesh_factory import infer_preset, slugify
-from .physical_units import load_scale_metadata, save_scale_metadata
+from .physical_units import load_scale_metadata, save_scale_metadata, write_stl
 from .projects import ProjectError
 from .providers import ReconstructionOutput, provider_capabilities
 
@@ -89,7 +89,16 @@ def install(m) -> None:
         metadata = load_scale_metadata(path)
         loaded = ga.load_mesh_preserving(path)
         analysis = ga.analyze_mesh(loaded, metadata.status, 1000.0 if metadata.status == "calibrated" else None)
+        frame = metadata.frame
+        summary = analysis["summary"]
+        extents = [summary["extents"][a] for a in "xyz"]
+        summary["axis_frame"] = frame.describe()
+        summary["labelled_extents"] = frame.dimensions(extents, 6)
+        summary["labelled_dimensions_mm"] = frame.dimensions([e * 1000.0 for e in extents], 3) if metadata.status == "calibrated" else None
         return loaded, analysis, metadata
+
+    def current_up(metadata) -> str:
+        return "+" + metadata.frame.up_name
 
     def guarded(fn):
         if not HEAVY.acquire(blocking=False):
@@ -110,7 +119,7 @@ def install(m) -> None:
             "provider": caps,
             "multi_view_inference": caps["multi_view_inference"],
             "note": "The reconstruction provider reads exactly one photo. Extra photos help you pick the best view but do not change the reconstruction." if not caps["multi_view_inference"] else "",
-            "features": ["photo_check", "isolation_preview", "geometry_analysis", "component_cleanup", "orientation", "quality_report"],
+            "features": ["photo_check", "isolation_preview", "confirmed_crop", "geometry_analysis", "component_cleanup", "cleanup_plan", "orientation", "quality_report", "axis_frame"],
         }
 
     @app.post("/v1/geometry/photo-check")
@@ -138,6 +147,32 @@ def install(m) -> None:
             }
         return guarded(work)
 
+    @app.post("/v1/geometry/isolation-preview")
+    async def isolation_preview(image: UploadFile = File(...), crop_box: Optional[str] = Form(default=None), mask_background: bool = Form(default=False), auth=Depends(optional_auth)):
+        """Show exactly what a confirmed isolation would send to the provider. No job is created and no provider is called."""
+        limit = getattr(RUNTIME.settings, "upload_max_bytes", PHOTO_MAX_BYTES_FALLBACK)
+        content = await image.read(limit + 1)
+        if not content or len(content) > limit:
+            _fail(413, "image_too_large", "The photo is empty or exceeds the upload limit.")
+
+        def work():
+            started = time.time()
+            try:
+                box = ii.parse_crop_box(crop_box)
+                submission, report = ii.isolate_for_submission(content, "confirmed", box, alpha=False, mask_background=mask_background)
+            except ii.IsolationError as error:
+                _fail(422 if error.code in {"isolation_uncertain", "crop_invalid"} else 400, error.code, str(error))
+            return {
+                "ok": True,
+                "isolation": {k: v for k, v in report.items() if k != "mask"},
+                "preview_png_base64": base64.b64encode(ii.submission_preview_png(submission)).decode("ascii"),
+                "submission_bytes": len(submission),
+                "original_preserved": True,
+                "note": "This is the single image the reconstruction provider would receive. Your original photo is kept unchanged with the project.",
+                "processing_ms": int((time.time() - started) * 1000),
+            }
+        return guarded(work)
+
     @app.get("/v1/projects/{project_id}/models/{model_name}/analysis")
     def geometry_analysis(project_id: str, model_name: str, auth=Depends(required)):
         _, revision, path = resolve(auth, project_id, model_name)
@@ -145,24 +180,57 @@ def install(m) -> None:
         def work():
             started = time.time()
             loaded, analysis, metadata = analyse_path(path)
-            suggestion = ori.suggest_orientation(loaded.mesh, "+y")
-            return {"ok": True, "revision_id": revision["id"], "revision_seq": revision["seq"], **ga.public_analysis(analysis), "orientation": suggestion, "up_axis_confirmed": metadata.up_axis, "processing_ms": int((time.time() - started) * 1000)}
+            suggestion = ori.suggest_orientation(loaded.mesh, current_up(metadata))
+            return {"ok": True, "revision_id": revision["id"], "revision_seq": revision["seq"], **ga.public_analysis(analysis), "orientation": suggestion, "up_axis_confirmed": metadata.up_axis, "axis_frame": metadata.frame.describe(), "processing_ms": int((time.time() - started) * 1000)}
         return guarded(work)
 
+    def split_ids(value: str) -> list[str]:
+        return [v for v in value.split(",") if v][:200]
+
+    def selection_plan(analysis, action: str, ids: list[str], recommended: bool, allow_large: bool):
+        if recommended:
+            ids = analysis["recommended_remove_ids"]
+            action = "remove"
+            if not ids:
+                _fail(422, "nothing_to_remove", "No probable debris was found, so there is nothing to clean up.")
+        ids = ga.validate_component_ids(analysis, ids)
+        return ga.plan_cleanup(analysis, action, ids, allow_large)
+
     @app.get("/v1/projects/{project_id}/models/{model_name}/components/preview.glb")
-    def component_preview(project_id: str, model_name: str, highlight: str = "", remove: str = "", flagged: bool = False, auth=Depends(required)):
+    def component_preview(project_id: str, model_name: str, highlight: str = "", remove: str = "", keep: str = "", flagged: bool = False, mode: str = "overlay", auth=Depends(required)):
+        """``mode=overlay``: colour-coded diagnostic GLB. ``mode=result``: the model as it would be after removing ``remove`` (or everything but ``keep``)."""
         _, _, path = resolve(auth, project_id, model_name)
-        highlight_ids = [v for v in highlight.split(",") if v][:200]
-        remove_ids = [v for v in remove.split(",") if v][:200]
+        highlight_ids, remove_ids, keep_ids = split_ids(highlight), split_ids(remove), split_ids(keep)
+        if mode not in {"overlay", "result"}:
+            _fail(422, "mode_invalid", "Preview mode must be 'overlay' or 'result'.")
 
         def work():
             loaded, analysis, _ = analyse_path(path)
-            if highlight_ids:
-                ga.validate_component_ids(analysis, highlight_ids)
-            if remove_ids:
-                ga.validate_component_ids(analysis, remove_ids)
-            overlay = ga.preview_mesh(loaded.mesh, analysis, highlight_ids, remove_ids, mark_flagged=flagged)
-            return Response(overlay.export(file_type="glb"), media_type="model/gltf-binary", headers={"Cache-Control": "no-store"})
+            if mode == "result":
+                kept, _ = selection_plan(analysis, "keep" if keep_ids else "remove", keep_ids or remove_ids, False, True)
+                preview = ga.result_mesh(loaded.mesh, kept)
+            else:
+                if highlight_ids:
+                    ga.validate_component_ids(analysis, highlight_ids)
+                if remove_ids:
+                    ga.validate_component_ids(analysis, remove_ids)
+                preview = ga.preview_mesh(loaded.mesh, analysis, highlight_ids, remove_ids, mark_flagged=flagged)
+            return Response(preview.export(file_type="glb"), media_type="model/gltf-binary", headers={"Cache-Control": "no-store"})
+        return guarded(work)
+
+    @app.get("/v1/projects/{project_id}/models/{model_name}/components/plan")
+    def component_plan(project_id: str, model_name: str, remove: str = "", keep: str = "", recommended: bool = False, auth=Depends(required)):
+        """Dry run of a cleanup: what is removed and how the overall measured size would change. Nothing is written."""
+        _, revision, path = resolve(auth, project_id, model_name)
+        remove_ids, keep_ids = split_ids(remove), split_ids(keep)
+
+        def work():
+            loaded, analysis, metadata = analyse_path(path)
+            action = "keep" if keep_ids else "remove"
+            kept, plan = selection_plan(analysis, action, keep_ids or remove_ids, recommended, True)
+            change = ga.dimension_change(loaded.mesh, kept, metadata.frame, 1000.0 if metadata.status == "calibrated" else None)
+            large = 0 in [analysis["_all_component_ids"].index(v) for v in plan["removed_component_ids"]] or plan["removed_face_share"] > 0.5
+            return {"ok": True, "revision_id": revision["id"], "action": action, **plan, "requires_large_removal_confirmation": large, "dimension_change": change, "scale_status": metadata.status, "axis_frame": metadata.frame.describe(), "original_recoverable": True}
         return guarded(work)
 
     @app.get("/v1/projects/{project_id}/models/{model_name}/quality-report")
@@ -171,7 +239,7 @@ def install(m) -> None:
 
         def work():
             loaded, analysis, metadata = analyse_path(path)
-            suggestion = ori.suggest_orientation(loaded.mesh, "+y")
+            suggestion = ori.suggest_orientation(loaded.mesh, current_up(metadata))
             source_quality = None
             if project["source_artifact_id"]:
                 artifact = RUNTIME.repo.get_artifact(project["source_artifact_id"])
@@ -210,14 +278,11 @@ def install(m) -> None:
         return m._queue_derived_job(request, background, "edit", "deterministic-mesh-editor", "deterministic_edit", auth, payload.model_url, payload.project_id, idempotency_key, fingerprint, run_cleanup, label, payload.model_url, action, ids, payload.allow_large_removal)
 
     def export_revision(mesh: trimesh.Trimesh, label: str, metadata, features_from: Path | None) -> tuple[str, Path]:
-        """Write GLB (metres when calibrated, otherwise model units) and STL (mm when calibrated) without destructive merging."""
+        """Write GLB (metres when calibrated, otherwise model units) and a Z-up STL (mm when calibrated) without destructive merging."""
         name = f"{slugify(label)}-{str(int(time.time() * 1000))[-7:]}.glb"
         glb_path = MODELS_DIR / name
         mesh.export(glb_path, file_type="glb")
-        stl_mesh = mesh.copy()
-        if metadata.status == "calibrated":
-            stl_mesh.apply_scale(1000.0)
-        stl_mesh.export(glb_path.with_suffix(".stl"), file_type="stl")
+        write_stl(mesh, glb_path.with_suffix(".stl"), metadata.frame, 1000.0 if metadata.status == "calibrated" else 1.0)
         save_scale_metadata(glb_path, metadata)
         if features_from is not None and features_from.with_suffix(".features.json").is_file():
             glb_path.with_suffix(".features.json").write_bytes(features_from.with_suffix(".features.json").read_bytes())
@@ -228,7 +293,7 @@ def install(m) -> None:
         welded.merge_vertices()
         if metadata.status == "calibrated":
             welded.apply_scale(1000.0)
-        return validate_for_print(welded, metadata.status)
+        return validate_for_print(welded, metadata.status, metadata.frame)
 
     def finish(job, base_url, label, model_path, metadata, summary, operations, validation, engine="deterministic-mesh-editor"):
         generated = ReconstructionOutput(engine=engine, model_name=model_path.name, model_path=model_path, stl_name=model_path.with_suffix(".stl").name, stl_path=model_path.with_suffix(".stl"), detected_family=infer_preset(label), notes=summary, provider_kind="deterministic_edit")
@@ -246,12 +311,18 @@ def install(m) -> None:
                 loaded, analysis, metadata = analyse_path(path)
                 ids = ga.validate_component_ids(analysis, ids)
                 keep, plan = ga.plan_cleanup(analysis, action, ids, allow_large)
+                change = ga.dimension_change(loaded.mesh, keep, metadata.frame, 1000.0 if metadata.status == "calibrated" else None)
                 cleaned = ga.apply_cleanup(loaded.mesh, keep)
+                metadata = metadata.with_up_axis(metadata.frame.up_name)
                 name, out = export_revision(cleaned, f"{label}-cleaned", metadata, path)
                 validation = validation_for(cleaned, metadata)
             finally:
                 HEAVY.release()
             summary = f"Removed {len(plan['removed_component_ids'])} part(s) ({plan['removed_faces']} faces). Original mesh, textures and scale kept; previous revision is available via Undo."
+            if change["warning"]:
+                summary += " " + change["warning"]
+                validation["warnings"].insert(0, change["warning"])
+            validation["dimension_change"] = change
             finish(job, base_url, label, out, metadata, summary, ["component cleanup: " + ",".join(plan["removed_component_ids"])], validation)
         except (ga.ComponentSelectionError, ga.GeometryAnalysisError, ValueError) as error:
             job.update(status="error", progress=100, error=str(error), error_code=getattr(error, "code", "cleanup_failed"))
@@ -265,7 +336,9 @@ def install(m) -> None:
         if (payload.source_up in (None, "+y")) and not payload.center and not payload.ground:
             _fail(422, "nothing_to_change", "Choose a rotation, centring or ground alignment.")
         filename = Path(urlparse(payload.model_url).path).name
-        resolve(auth, payload.project_id, filename, payload.base_revision_id)
+        _, _, path = resolve(auth, payload.project_id, filename, payload.base_revision_id)
+        if load_scale_metadata(path).frame.legacy and not payload.source_up:
+            _fail(422, "legacy_axes_require_standardization", "This model was calibrated with the legacy Z-up axes. Standardize its axes (rotate +Z to up) before centring or ground alignment.")
         label = m.classify_label(payload.label)
         fingerprint = hashlib.sha256(f"orient|{payload.model_url}|{payload.source_up}|{payload.center}|{payload.ground}|{payload.project_id}".encode()).hexdigest()
         return m._queue_derived_job(request, background, "edit", "deterministic-mesh-editor", "deterministic_edit", auth, payload.model_url, payload.project_id, idempotency_key, fingerprint, run_orient, label, payload.model_url, payload.source_up, payload.center, payload.ground)
@@ -285,12 +358,13 @@ def install(m) -> None:
                 after = np.sort(np.ptp(np.asarray(oriented.vertices), axis=0))
                 if not np.allclose(before, after, rtol=1e-6, atol=1e-9):
                     raise ValueError("Orientation would change the model's dimensions, so it was not applied.")
-                new_metadata = type(metadata)(**{**metadata.__dict__, "up_axis": "y" if source_up else metadata.up_axis})
+                # After orientation the mesh is glTF Y-up by construction; record it so editing/calibration use Y as height.
+                new_metadata = metadata.with_up_axis("y")
                 name, out = export_revision(oriented, f"{label}-oriented", new_metadata, path)
                 validation = validation_for(oriented, new_metadata)
             finally:
                 HEAVY.release()
-            parts = [f"rotated so {source_up} faces up" if source_up and source_up != "+y" else None, "centred" if center else None, "placed on ground" if ground else None]
+            parts = [f"rotated so {source_up} faces up" if source_up and source_up != "+y" else None, "axes standardized to Y-up" if metadata.frame.legacy else None, "centred" if center else None, "placed on ground" if ground else None]
             summary = "Orientation updated: " + ", ".join(p for p in parts if p) + ". Dimensions unchanged."
             finish(job, base_url, label, out, new_metadata, summary, ["orientation: " + ", ".join(p for p in parts if p)], validation)
         except ValueError as error:
@@ -331,7 +405,7 @@ def build_report(analysis: dict, metadata, orientation: dict, source_quality: di
     return {
         "source_image": {"kind": "image_heuristic", "available": source_quality is not None, "issues": source_issues, "note": "Photo checks are heuristics, not a measure of model accuracy."},
         "geometry": {"issues": geometry_issues, "faces": summary["faces"], "vertices": summary["vertices"], "components": summary["component_count"], "watertight": integrity["watertight"], "disconnected_components": max(0, summary["component_count"] - 1), "probable_debris_components": len(flagged)},
-        "physical_scale": {"status": metadata.status, "dimensions_mm": summary["dimensions_mm"], "note": "Calibrated from one user-supplied measurement along one axis; other dimensions follow from the reconstruction and are not independently verified." if metadata.status == "calibrated" else "Not calibrated: sizes are in arbitrary model units."},
+        "physical_scale": {"status": metadata.status, "dimensions_mm": summary.get("labelled_dimensions_mm") or summary["dimensions_mm"], "axis_frame": summary.get("axis_frame"), "note": "Calibrated from one user-supplied measurement along one axis; other dimensions follow from the reconstruction and are not independently verified." if metadata.status == "calibrated" else "Not calibrated: sizes are in arbitrary model units."},
         "printability": {"watertight": integrity["watertight"], "wall_thickness": "not_measured", "dimensional_fidelity": "not_measured", "manufacturing_ready": "not_assessed", "note": "A watertight mesh is not necessarily printable. Wall thickness, overhangs and fit were not measured."},
         "orientation": {"status": orientation["status"], "suggested_up": orientation.get("suggested_up"), "reason": orientation["reason"]},
         "reconstruction_confidence": "not_measured",

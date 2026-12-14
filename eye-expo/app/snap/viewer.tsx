@@ -77,7 +77,7 @@ function WebGlbViewer({ url, token, overrideSource }: { url: string; token?: str
   return (
     <View style={styles.webViewer}>
       {modelSource ? React.createElement('model-viewer', { key: modelSource, ref: viewerRef, src: modelSource, loading: 'eager', 'camera-controls': true, 'auto-rotate': true, 'shadow-intensity': '1', exposure: '1.1', 'camera-target': 'auto auto auto', style: { width: '100%', height: '100%', touchAction: 'pan-y' } } as any) : null}
-      {status ? <View style={styles.viewerStatus}><Text style={styles.viewerStatusText}>{status}</Text></View> : null}
+      {status ? <View style={styles.viewerStatus}><Text style={styles.viewerStatusText} testID="viewer-status">{status}</Text></View> : null}
     </View>
   );
 }
@@ -122,7 +122,7 @@ export default function ViewerScreen() {
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
       <Text style={styles.title}>3D Preview</Text>
       <Text style={styles.subtitle}>{generatedModelName || `${targetLabel || 'Object'} model`}</Text>
-      <View key={modelUrl || 'unavailable'} style={styles.viewerBox}>
+      <View key={modelUrl || 'unavailable'} style={styles.viewerBox} testID="viewer-box">
         {modelUrl && Platform.OS === 'web' ? <WebGlbViewer key={modelUrl} url={modelUrl} token={authToken} overrideSource={previewUrl} /> : <View style={styles.unavailable}><Text style={styles.unavailableText}>{modelUrl ? 'Interactive 3D viewing is available on web.' : 'No model is loaded in this session.'}</Text></View>}
       </View>
       <Text style={styles.label}>{targetLabel || 'Object'} {modelUrl ? '3D model' : 'model not loaded'}</Text>
@@ -133,11 +133,11 @@ export default function ViewerScreen() {
       {modelUrl || modelHistory.length ? <AiMeshEditor /> : null}
       <ProjectPanel />
       <View style={styles.actions}>
-        {!modelUrl && projectId && authToken ? <Pressable style={styles.primaryButton} disabled={recovering} onPress={() => void reloadSavedProject()}><Text style={styles.buttonText}>{recovering ? 'Reloading…' : 'Reload Saved Model'}</Text></Pressable> : null}
+        {!modelUrl && projectId && authToken ? <Pressable style={styles.primaryButton} disabled={recovering} testID="viewer-reload-project" onPress={() => void reloadSavedProject()}><Text style={styles.buttonText}>{recovering ? 'Reloading…' : 'Reload Saved Model'}</Text></Pressable> : null}
         {!modelUrl && authToken ? <Pressable style={styles.secondaryButton} onPress={() => router.push('/account')}><Text style={styles.buttonText}>My Projects</Text></Pressable> : null}
         {!modelUrl && !authToken ? <Pressable style={styles.primaryButton} onPress={() => router.push('/account')}><Text style={styles.buttonText}>Sign In</Text></Pressable> : null}
-        {downloadUrl ? <Pressable style={styles.primaryButton} onPress={() => void openArtifact(downloadUrl, authToken, generatedModelName || 'dragonfly-model.glb')}><Text style={styles.buttonText}>Open / Download GLB</Text></Pressable> : null}
-        {generatedStlUrl && modelUrl ? <Pressable style={styles.secondaryButton} onPress={() => void openArtifact(generatedStlUrl, authToken, generatedModelName?.replace(/\.glb$/i, '.stl') || 'dragonfly-model.stl')}><Text style={styles.buttonText}>Download STL (mm)</Text></Pressable> : null}
+        {downloadUrl ? <Pressable style={styles.primaryButton} testID="viewer-download-glb" onPress={() => void openArtifact(downloadUrl, authToken, generatedModelName || 'dragonfly-model.glb')}><Text style={styles.buttonText}>Open / Download GLB</Text></Pressable> : null}
+        {generatedStlUrl && modelUrl ? <Pressable style={styles.secondaryButton} testID="viewer-download-stl" onPress={() => void openArtifact(generatedStlUrl, authToken, generatedModelName?.replace(/\.glb$/i, '.stl') || 'dragonfly-model.stl')}><Text style={styles.buttonText}>Download STL (mm)</Text></Pressable> : null}
         {!modelUrl ? <Pressable style={styles.darkButton} onPress={() => router.replace('/snap/reconstruct')}><Text style={styles.buttonText}>Return to Generation</Text></Pressable> : null}
         <Pressable style={modelUrl ? styles.primaryButton : styles.darkButton} onPress={() => router.push('/snap/result')}><Text style={styles.buttonText}>Back to Result</Text></Pressable>
       </View>

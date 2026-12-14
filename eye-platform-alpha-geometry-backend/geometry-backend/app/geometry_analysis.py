@@ -31,7 +31,9 @@ SMALL_DIAGONAL_SHARE = 0.15
 # A small component further than this fraction of the model diagonal from the main body is floating.
 FLOATING_GAP_SHARE = 0.01
 THIN_RATIO = 0.02
-MAX_ANALYSIS_FACES = 2_000_000
+# ~0.7 MB peak RSS per 1k faces measured end-to-end (load + analysis + overlay preview GLB) on top of a ~125 MB
+# process baseline; 400k faces keeps a 512 MB instance near ~400 MB with one task at a time (HEAVY semaphore).
+MAX_ANALYSIS_FACES = 400_000
 
 
 class GeometryAnalysisError(ValueError):
@@ -74,13 +76,35 @@ def load_mesh_preserving(path: Path) -> LoadedMesh:
     return LoadedMesh(mesh, sha256_file(path), count, preserved)
 
 
+def _unique_rows_inverse(columns: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    """Exact row-unique via lexsort: (inverse index per row, counts per unique row).
+
+    Equivalent to ``np.unique(rows, axis=0, return_inverse=True, return_counts=True)`` but without the void-dtype
+    copies that made the axis=0 path the memory peak of the analysis on large meshes.
+    """
+    n = len(columns[0])
+    if n == 0:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    order = np.lexsort(columns[::-1])
+    changed = np.zeros(n, dtype=bool)
+    changed[0] = True
+    for column in columns:
+        sorted_column = column[order]
+        changed[1:] |= sorted_column[1:] != sorted_column[:-1]
+    group = np.cumsum(changed) - 1
+    inverse = np.empty(n, dtype=np.int64)
+    inverse[order] = group
+    counts = np.bincount(group, minlength=int(group[-1]) + 1)
+    return inverse, counts
+
+
 def _weld_indices(vertices: np.ndarray) -> np.ndarray:
     """Map each vertex to a canonical index by position so seams/duplicated vertices don't split components."""
     extent = float(np.max(np.ptp(vertices, axis=0))) if len(vertices) else 0.0
     step = max(extent * 1e-7, 1e-12)
     quantised = np.round(vertices / step).astype(np.int64)
-    _, inverse = np.unique(quantised, axis=0, return_inverse=True)
-    return inverse.reshape(-1)
+    inverse, _ = _unique_rows_inverse([quantised[:, 0], quantised[:, 1], quantised[:, 2]])
+    return inverse
 
 
 def _label_vertices(vertex_count: int, faces: np.ndarray) -> np.ndarray:
@@ -115,9 +139,7 @@ def _edge_stats(faces: np.ndarray) -> dict:
     real = directed[directed[:, 0] != directed[:, 1]]
     if len(real) == 0:
         return {"boundary": 0, "nonmanifold": 0, "inconsistent": 0, "edges": 0}
-    undirected = np.sort(real, axis=1)
-    _, inverse, counts = np.unique(undirected, axis=0, return_inverse=True, return_counts=True)
-    inverse = inverse.reshape(-1)
+    inverse, counts = _unique_rows_inverse([np.minimum(real[:, 0], real[:, 1]), np.maximum(real[:, 0], real[:, 1])])
     nonmanifold = int(np.count_nonzero(counts > 2))
     boundary = int(np.count_nonzero(counts == 1))
     # In a consistently wound manifold edge the two faces traverse it in opposite directions.
@@ -361,6 +383,41 @@ def apply_cleanup(mesh: trimesh.Trimesh, keep: np.ndarray) -> trimesh.Trimesh:
     if len(result.faces) == 0:
         raise ComponentSelectionError("This would remove the entire model. Keep at least one part.", 422, "would_empty_model")
     return result
+
+
+DIMENSION_CHANGE_TOLERANCE = 0.005
+
+
+def dimension_change(mesh: trimesh.Trimesh, keep: np.ndarray, frame, unit_to_mm: float | None) -> dict:
+    """Overall bounding-box dimensions before/after removing the faces outside ``keep``.
+
+    Detached debris often pushes the bounding box out, so a calibration made against the whole model can describe a
+    size the remaining object never had. The report makes that visible; it never rescales anything itself.
+    """
+    vertices = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces)
+    before_ext = np.ptp(vertices[np.unique(faces)], axis=0)
+    kept_vertices = vertices[np.unique(faces[keep])]
+    after_ext = np.ptp(kept_vertices, axis=0) if len(kept_vertices) else np.zeros(3)
+    factor = unit_to_mm if unit_to_mm else 1.0
+    digits = 3 if unit_to_mm else 6
+    before = frame.dimensions(before_ext * factor, digits)
+    after = frame.dimensions(after_ext * factor, digits)
+    relative = {k: (0.0 if before[k] == 0 else (after[k] - before[k]) / before[k]) for k in before}
+    changed = any(abs(v) > DIMENSION_CHANGE_TOLERANCE for v in relative.values())
+    unit = "mm" if unit_to_mm else "model units"
+    warning = None
+    if changed:
+        parts = [f"{k} {before[k]:g} → {after[k]:g} {unit}" for k in ("width", "height", "depth") if abs(relative[k]) > DIMENSION_CHANGE_TOLERANCE]
+        warning = "Removing these parts changes the measured overall size: " + ", ".join(parts) + "."
+        if unit_to_mm:
+            warning += " The calibration was made against the old extents; re-check or re-calibrate after cleanup."
+    return {"unit": unit, "before": before, "after": after, "relative_change": {k: round(v, 4) for k, v in relative.items()}, "changed": changed, "warning": warning}
+
+
+def result_mesh(mesh: trimesh.Trimesh, keep: np.ndarray) -> trimesh.Trimesh:
+    """What the model would look like after cleanup (not persisted)."""
+    return apply_cleanup(mesh, keep)
 
 
 def preview_mesh(mesh: trimesh.Trimesh, analysis: dict, highlight: list[str], remove: list[str], mark_flagged: bool = False) -> trimesh.Trimesh:

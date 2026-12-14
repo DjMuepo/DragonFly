@@ -32,10 +32,15 @@ export type GeometryResponse = {
     dimensions_model_units: { width: number; depth: number; height: number } | null;
     minimum_feature_thickness_mm: number | null;
     minimum_feature_thickness_status: 'not_measured' | 'measured';
+    axis_convention?: 'y_up' | 'legacy_z_up';
+    up_axis?: 'y' | 'z';
     warnings: string[];
   };
   scale_status: 'unknown' | 'calibrated';
   calibration?: { axis: 'width' | 'depth' | 'height'; value_mm: number; source_measurement: string };
+  /** Axis frame of the stored GLB. Legacy Z-up models keep their calibration until the user standardizes axes. */
+  axis_convention?: 'y_up' | 'legacy_z_up';
+  up_axis?: 'y' | 'z';
   quality_mode?: 'FAST' | 'STANDARD' | 'HIGH_QUALITY';
   preprocessing?: {
     quality_mode: 'FAST' | 'STANDARD' | 'HIGH_QUALITY';
@@ -208,7 +213,13 @@ export async function generateGeometryFromImage(params: { imageUri?: string; lab
   form.append('label', label);
   form.append('confidence', String(params.confidence ?? 0.7));
   form.append('quality_mode', params.qualityMode ?? 'STANDARD');
-  if (useSnapStore.getState().isolationMode === 'auto') form.append('isolation', 'auto');
+  const { isolationMode, isolationCropBox, isolationMaskBackground } = useSnapStore.getState();
+  if (isolationMode === 'auto') form.append('isolation', 'auto');
+  else if (isolationMode === 'confirmed') {
+    form.append('isolation', 'confirmed');
+    if (isolationCropBox) form.append('crop_box', isolationCropBox.map((v) => v.toFixed(4)).join(','));
+    if (isolationMaskBackground) form.append('mask_background', 'true');
+  }
   if (typeof window !== 'undefined') {
     const imageRes = await fetch(params.imageUri);
     if (!imageRes.ok) throw new Error('Could not read the selected photo. Select it again and retry.');

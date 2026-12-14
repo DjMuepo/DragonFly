@@ -132,10 +132,12 @@ with TestClient(app) as client:
     assert calibrated["scale_status"] == "calibrated"
     assert calibrated["calibration"]["value_mm"] == 180
     assert calibrated["validation"]["dimensions_mm"]["height"] == 180
+    assert calibrated["axis_convention"] == "y_up" and calibrated["up_axis"] == "y", calibrated
     calibrated_glb = trimesh.load(MODELS_DIR / calibrated["model_name"], force="mesh")
     calibrated_stl = trimesh.load((MODELS_DIR / calibrated["model_name"]).with_suffix(".stl"), force="mesh")
-    assert np.isclose(calibrated_glb.extents[2], 0.18, atol=1e-5)
-    assert np.isclose(calibrated_stl.extents[2], 180, atol=1e-3)
+    assert np.isclose(calibrated_glb.extents[1], 0.18, atol=1e-5), "uncalibrated GLB without a sidecar is glTF Y-up: height is Y"
+    assert np.isclose(calibrated_stl.extents[2], 180, atol=1e-3), "STL is Z-up mm"
+    assert np.allclose(sorted(calibrated_stl.extents), sorted(calibrated_glb.extents * 1000), atol=1e-3)
     response = client.post(
         "/v1/geometry/edit",
         json={
@@ -153,7 +155,7 @@ with TestClient(app) as client:
     assert result["stl_download_url"].endswith(".stl")
     exported = trimesh.load(MODELS_DIR / result["model_name"], force="mesh")
     exported_stl = trimesh.load((MODELS_DIR / result["model_name"]).with_suffix(".stl"), force="mesh")
-    assert np.isclose(exported.extents[2], 0.2, atol=1e-5)
+    assert np.isclose(exported.extents[1], 0.2, atol=1e-5)
     assert round(float(exported_stl.extents[2])) == 200
     assert round(float(exported_stl.bounding_box.centroid[0])) == 5
     assert result["scale_status"] == "calibrated"
@@ -210,7 +212,7 @@ with TestClient(app) as client:
     remove_base_job = client.get(f"/v1/geometry/jobs/{remove_base.json()['job_id']}").json()
     assert remove_base_job["status"] == "done", remove_base_job
     removed_mesh = trimesh.load(MODELS_DIR / remove_base_job["result"]["model_name"], force="mesh")
-    assert np.isclose(removed_mesh.extents[2], 0.18, atol=1e-5)
+    assert np.isclose(removed_mesh.extents[1], 0.18, atol=1e-5)
     calibrated_mesh = trimesh.load(MODELS_DIR / calibrated["model_name"], force="mesh")
     assert np.allclose(removed_mesh.extents, calibrated_mesh.extents, atol=1e-6)
     assert np.isclose(removed_mesh.volume, calibrated_mesh.volume, rtol=1e-6)

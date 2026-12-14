@@ -23,6 +23,7 @@ from .mesh_factory import infer_preset
 from .mesh_factory import export_trimesh
 from .mesh_editing import DeterministicMeshEditor, EditResult, FeatureEditingProvider, UnsupportedEditError, validate_for_print
 from .image_preprocessing import prepare_reconstruction_image
+from .axes import Y_UP
 from .physical_units import ScaleMetadata, calibrate_mesh, export_manufacturing_mesh, load_scale_metadata, mesh_from_glb_for_edit, save_scale_metadata
 from .providers import ProceduralProvider, ReconstructionRequest, reconstruct, select_provider
 from .environment import application_environment
@@ -133,6 +134,9 @@ class GeometryResponse(BaseModel):
     validation: Optional[dict] = None
     scale_status: str = "unknown"
     calibration: Optional[dict] = None
+    # Axis frame of the stored GLB: "y_up" (glTF) or "legacy_z_up" (pre-Phase-3.1 calibrated models).
+    axis_convention: Optional[str] = None
+    up_axis: Optional[str] = None
     quality_mode: str = "STANDARD"
     preprocessing: Optional[dict] = None
     hidden_surface_uncertainty: Optional[str] = None
@@ -196,6 +200,8 @@ def _model_response(base_url: str, job_id: str, label: str, generated, edit_meta
             "value_mm": metadata.calibrated_value_mm,
             "source_measurement": metadata.source_measurement,
         } if metadata.status == "calibrated" else None,
+        axis_convention=metadata.frame.convention,
+        up_axis=metadata.frame.up_name,
         **(edit_metadata or {}),
     )
     return payload
@@ -239,7 +245,8 @@ def _run_generation(job_id: str, base_url: str, label: str, confidence: float, i
                 allow_procedural_fallback=os.environ.get("EYE_ALLOW_PROCEDURAL_FALLBACK") == "1",
             )
         active_stage = "result_validation"
-        save_scale_metadata(generated.model_path, ScaleMetadata(status="unknown"))
+        # Every provider (and the procedural generator) writes glTF, which is Y-up by specification.
+        save_scale_metadata(generated.model_path, ScaleMetadata(status="unknown", up_axis="y"))
         generation_metadata = {
             "quality_mode": quality_mode,
             "preprocessing": preprocessing,
@@ -250,7 +257,7 @@ def _run_generation(job_id: str, base_url: str, label: str, confidence: float, i
             generation_metadata["validation"] = generated.validation
         elif not photo_reconstruction:
             generated_mesh = __import__("trimesh").load(generated.model_path, force="mesh")
-            generation_metadata["validation"] = validate_for_print(generated_mesh, "unknown")
+            generation_metadata["validation"] = validate_for_print(generated_mesh, "unknown", Y_UP)
             del generated_mesh
         _log_reconstruction_event(job_id, "model_stored", provider=generated.engine, provider_kind=generated.provider_kind, model_name=generated.model_name, model_bytes=generated.model_path.stat().st_size, model_url=f"{base_url}/v1/geometry/models/{generated.model_name}", status="ok")
         job.update(
@@ -380,11 +387,14 @@ def _run_edit(job_id: str, base_url: str, label: str, model_url: str | None, pro
                     raise UnsupportedEditError("The original mesh revision for this fused base is unavailable; use Undo to restore it safely.")
                 restore_metadata = load_scale_metadata(restore_path)
                 base_restore_mesh = mesh_from_glb_for_edit(restore_path, restore_metadata)
-        edited = DeterministicMeshEditor().apply(source, prompt, scale_status=scale_metadata.status, feature_metadata=feature_metadata, base_restore_mesh=base_restore_mesh)
+        frame = scale_metadata.frame
+        # Record the frame the edit was made in so later revisions never fall back to guessing.
+        scale_metadata = scale_metadata.with_up_axis(frame.up_name)
+        edited = DeterministicMeshEditor().apply(source, prompt, scale_status=scale_metadata.status, feature_metadata=feature_metadata, base_restore_mesh=base_restore_mesh, frame=frame)
         if scale_metadata.status == "calibrated":
             model_name, model_path = export_manufacturing_mesh(edited.mesh, f"{label}-edited", MODELS_DIR, scale_metadata, center=False)
         else:
-            model_name, model_path = export_trimesh(edited.mesh, f"{label}-edited", MODELS_DIR, center=False)
+            model_name, model_path = export_trimesh(edited.mesh, f"{label}-edited", MODELS_DIR, center=False, stl_frame=frame)
             save_scale_metadata(model_path, scale_metadata)
         next_features = dict(feature_metadata) if edited.change_kind == "visual_only" else {}
         if edited.feature_metadata.get("remove_editor_base"):
@@ -414,7 +424,7 @@ def _run_edit(job_id: str, base_url: str, label: str, model_url: str | None, pro
             "change_kind": edited.change_kind,
             "edit_summary": edited.summary,
             "operations": edited.operations,
-            "validation": validate_for_print(edited.mesh, scale_metadata.status),
+            "validation": validate_for_print(edited.mesh, scale_metadata.status, frame),
         }
         job.update(
             status="done",
@@ -451,7 +461,7 @@ def _run_calibration(job_id: str, base_url: str, label: str, model_url: str, mea
             "change_kind": "geometry",
             "edit_summary": generated.notes,
             "operations": ["uniform physical calibration"],
-            "validation": validate_for_print(calibrated_mesh, "calibrated"),
+            "validation": validate_for_print(calibrated_mesh, "calibrated", metadata.frame),
         }
         job.update(status="done", progress=100, provider=generated.engine, provider_kind=generated.provider_kind, result=_model_response(base_url, job_id, label, generated, result_metadata).model_dump())
     except (UnsupportedEditError, ValueError) as error:
@@ -521,7 +531,7 @@ def generate_geometry(payload: GeometryRequest, request: Request, background: Ba
     return _create_geometry_job(request, background, label, payload.confidence, prompt=payload.prompt, quality_mode=payload.quality_mode, owner=auth[0] if auth else None, idempotency_key=idempotency_key, fingerprint=fingerprint)
 
 @app.post("/v1/geometry/generate-from-image", response_model=GeometryJobResponse, status_code=202)
-async def generate_geometry_from_image(request: Request, background: BackgroundTasks, idempotency_key: Optional[str] = Header(default=None), auth=Depends(optional_auth), label: str = Form(default="Object"), confidence: float = Form(default=0.7), quality_mode: Literal["FAST", "STANDARD", "HIGH_QUALITY"] = Form(default="STANDARD"), isolation: Literal["off", "auto", "confirmed"] = Form(default="off"), crop_box: Optional[str] = Form(default=None), image: Optional[UploadFile] = File(default=None)):
+async def generate_geometry_from_image(request: Request, background: BackgroundTasks, idempotency_key: Optional[str] = Header(default=None), auth=Depends(optional_auth), label: str = Form(default="Object"), confidence: float = Form(default=0.7), quality_mode: Literal["FAST", "STANDARD", "HIGH_QUALITY"] = Form(default="STANDARD"), isolation: Literal["off", "auto", "confirmed"] = Form(default="off"), crop_box: Optional[str] = Form(default=None), mask_background: bool = Form(default=False), image: Optional[UploadFile] = File(default=None)):
     if image is None:
         raise HTTPException(status_code=400, detail="An image is required for AI reconstruction")
     content = await image.read(RUNTIME.settings.upload_max_bytes + 1)
@@ -532,7 +542,7 @@ async def generate_geometry_from_image(request: Request, background: BackgroundT
             source.verify()
     except (UnidentifiedImageError, OSError, ValueError):
         raise HTTPException(status_code=400, detail="The uploaded file is not a valid image") from None
-    fingerprint_suffix = "" if isolation == "off" else f"|{isolation}|{crop_box}"
+    fingerprint_suffix = "" if isolation == "off" else f"|{isolation}|{crop_box}|{int(mask_background)}"
     fingerprint = hashlib.sha256(content + f"|{label}|{confidence}|{quality_mode}{fingerprint_suffix}".encode()).hexdigest()
     original_content = content
     isolation_report = None
@@ -540,7 +550,7 @@ async def generate_geometry_from_image(request: Request, background: BackgroundT
         from .image_intelligence import IsolationError, isolate_for_submission, parse_crop_box
         try:
             with PREPROCESSING_LOCK:
-                content, isolation_report = isolate_for_submission(content, isolation, parse_crop_box(crop_box), alpha=False)
+                content, isolation_report = isolate_for_submission(content, isolation, parse_crop_box(crop_box), alpha=False, mask_background=mask_background)
         except IsolationError as error:
             raise HTTPException(status_code=422, detail={"code": error.code, "message": str(error)}) from None
     if idempotency_key:

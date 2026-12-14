@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 import numpy as np
 import trimesh
 
+from .axes import LEGACY_Z_UP, AxisFrame
+
 
 class UnsupportedEditError(ValueError):
     pass
@@ -57,6 +59,17 @@ class FeatureEditingProvider:
         return len(mesh.vertices) <= 32 and len(mesh.faces) <= 48 and mesh.is_watertight
 
     @staticmethod
+    def _slab(mesh: trimesh.Trimesh, thickness: float, up: int, level: float, footprint: float) -> trimesh.Trimesh:
+        """Axis-aligned box ``thickness`` thick along ``up``, covering ``footprint`` x the mesh footprint, centred at ``level``."""
+        extents = [float(e) * footprint for e in mesh.extents]
+        extents[up] = thickness
+        tool = trimesh.creation.box(extents=extents)
+        centre = [float(c) for c in mesh.bounding_box.centroid]
+        centre[up] = level
+        tool.apply_translation(centre)
+        return tool
+
+    @staticmethod
     def _hollow_mesh(mesh: trimesh.Trimesh, thickness: float) -> trimesh.Trimesh:
         import manifold3d
 
@@ -86,8 +99,9 @@ class FeatureEditingProvider:
             raise UnsupportedEditError("Hollowing did not produce a watertight shell.")
         return result
 
-    def apply(self, mesh: trimesh.Trimesh, prompt: str, scale_status: str = "unknown", feature_metadata: dict | None = None, base_restore_mesh: trimesh.Trimesh | None = None) -> EditResult | None:
+    def apply(self, mesh: trimesh.Trimesh, prompt: str, scale_status: str = "unknown", feature_metadata: dict | None = None, base_restore_mesh: trimesh.Trimesh | None = None, frame: AxisFrame = LEGACY_Z_UP) -> EditResult | None:
         lowered = prompt.lower()
+        up = frame.up
         feature_request = re.search(r"\b(add|remove|delete|cut|create)\b", lowered)
         advanced = re.search(r"\b(hole|through[- ]hole|hollow|wall thickness|walls|cut|trim|handle|fillet|round|chamfer|thread)\b", lowered)
         if re.search(r"\b(fillet|round(?:ed|ing)?|chamfer|thread(?:s|ed)?)\b", lowered):
@@ -105,7 +119,7 @@ class FeatureEditingProvider:
             if not match:
                 raise ClarificationRequiredError("What diameter should the hole be? Give a measurement in mm.")
             diameter = float(match.group(1) or match.group(2) or match.group(3))
-            axis = next((name for name in "xyz" if re.search(rf"through\s+(?:the\s+)?{name}(?:\s+axis)?", lowered)), "z")
+            axis = next((name for name in "xyz" if re.search(rf"through\s+(?:the\s+)?{name}(?:\s+axis)?", lowered)), frame.up_name)
             axis_index = {"x": 0, "y": 1, "z": 2}[axis]
             tool = trimesh.creation.cylinder(radius=diameter / 2, height=float(np.linalg.norm(mesh.extents)) * 2, sections=64)
             if axis_index == 0:
@@ -129,9 +143,7 @@ class FeatureEditingProvider:
             if not cut_match:
                 raise ClarificationRequiredError("Specify how many mm to cut and which side or plane.")
             amount = float(cut_match.group(1))
-            z_min = float(mesh.bounds[0][2])
-            tool = trimesh.creation.box(extents=(float(mesh.extents[0]) * 2, float(mesh.extents[1]) * 2, amount))
-            tool.apply_translation((float(mesh.centroid[0]), float(mesh.centroid[1]), z_min + amount / 2))
+            tool = self._slab(mesh, amount, up, float(mesh.bounds[0][up]) + amount / 2, 2.0)
             result = self._boolean(mesh, tool, "difference")
             return EditResult(result, "geometry", f"Cut {amount:g} mm from the bottom.", [f"cut bottom {amount:g} mm"])
 
@@ -142,7 +154,8 @@ class FeatureEditingProvider:
             diameter = float(handle.group(1))
             major, minor = diameter * 0.38, diameter * 0.12
             tool = trimesh.creation.torus(major_radius=major, minor_radius=minor, major_sections=48, minor_sections=12)
-            extents = mesh.extents
+            if up == 1:
+                tool.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, (1, 0, 0)))  # torus ring stands in the vertical plane
             tool.apply_translation((float(mesh.bounds[1][0]) + major * 0.75, float(mesh.centroid[1]), float(mesh.centroid[2])))
             result = self._boolean(mesh, tool, "union")
             return EditResult(result, "geometry", f"Added a loop handle with {diameter:g} mm outside diameter.", [f"handle {diameter:g} mm"])
@@ -164,9 +177,7 @@ class FeatureEditingProvider:
                 raise ClarificationRequiredError("What thickness should the base be? Give a measurement in mm.")
             thickness = float(thickness_match.group(1))
             overlap = min(0.5, thickness * 0.1)
-            tool = trimesh.creation.box(extents=(float(mesh.extents[0]) * 0.9, float(mesh.extents[1]) * 0.9, thickness))
-            bounds_center = mesh.bounding_box.centroid
-            tool.apply_translation((float(bounds_center[0]), float(bounds_center[1]), float(mesh.bounds[0][2]) - thickness / 2 + overlap))
+            tool = self._slab(mesh, thickness, up, float(mesh.bounds[0][up]) - thickness / 2 + overlap, 0.9)
             result = self._boolean(mesh, tool, "union")
             return EditResult(result, "geometry", f"Added a {thickness:g} mm base.", [f"add base {thickness:g} mm"], {"editor_base_thickness_mm": thickness, "editor_base_overlap_mm": overlap})
 
@@ -180,11 +191,11 @@ class FeatureEditingProvider:
 
 
 class EditIntentInterpreter:
-    axis_names = {"width": 0, "wide": 0, "depth": 1, "deep": 1, "height": 2, "high": 2, "tall": 2}
-
-    def interpret(self, mesh: trimesh.Trimesh, prompt: str) -> EditIntent:
+    def interpret(self, mesh: trimesh.Trimesh, prompt: str, frame: AxisFrame = LEGACY_Z_UP) -> EditIntent:
         text = re.sub(r"[^a-z0-9.%+-]+", " ", prompt.lower()).strip()
         operations: list[StructuredOperation] = []
+        axis_names = {word: frame.index(word) for word in ("width", "wide", "depth", "deep", "height", "high", "tall")}
+        label = frame.label
 
         for match in re.finditer(r"(\d+(?:\.\d+)?)\s*%\s*(larger|bigger|smaller)", text):
             percent, direction = float(match.group(1)), match.group(2)
@@ -194,34 +205,36 @@ class EditIntentInterpreter:
         dimension_words = "width|wide|depth|deep|height|high|tall"
         for match in re.finditer(rf"(\d+(?:\.\d+)?)\s*mm\s*\b({dimension_words})\b", text):
             target, word = float(match.group(1)), match.group(2)
-            axis = self.axis_names[word]
-            operations.append(StructuredOperation("set_dimension", axis, target, f"set {self._axis_label(axis)} to {target:g} mm"))
+            axis = axis_names[word]
+            operations.append(StructuredOperation("set_dimension", axis, target, f"set {label(axis)} to {target:g} mm"))
 
         for match in re.finditer(rf"increase\s+(?:the\s+|its\s+)?({dimension_words})\s+by\s+(\d+(?:\.\d+)?)\s*(%|mm)", text):
             word, amount, unit = match.group(1), float(match.group(2)), match.group(3)
-            axis = self.axis_names[word]
+            axis = axis_names[word]
             kind = "scale_axis" if unit == "%" else "increase_dimension"
             value = 1 + amount / 100 if unit == "%" else amount
-            operations.append(StructuredOperation(kind, axis, value, f"increase {self._axis_label(axis)} by {amount:g}{unit}"))
+            operations.append(StructuredOperation(kind, axis, value, f"increase {label(axis)} by {amount:g}{unit}"))
 
         for match in re.finditer(rf"(?:make|increase)\s+(?:it\s+|the\s+|its\s+)?(\d+(?:\.\d+)?)\s*mm\s+(wider|deeper|taller)", text):
             amount, adjective = float(match.group(1)), match.group(2)
-            axis = {"wider": 0, "deeper": 1, "taller": 2}[adjective]
-            operations.append(StructuredOperation("increase_dimension", axis, amount, f"increase {self._axis_label(axis)} by {amount:g}mm"))
+            axis = frame.index(adjective)
+            operations.append(StructuredOperation("increase_dimension", axis, amount, f"increase {label(axis)} by {amount:g}mm"))
 
         for match in re.finditer(rf"(\d+(?:\.\d+)?)\s*%\s*({dimension_words})(?:er)?", text):
             amount, word = float(match.group(1)), match.group(2)
-            axis = self.axis_names[word]
-            operations.append(StructuredOperation("scale_axis", axis, 1 + amount / 100, f"increase {self._axis_label(axis)} by {amount:g}%"))
+            axis = axis_names[word]
+            operations.append(StructuredOperation("scale_axis", axis, 1 + amount / 100, f"increase {label(axis)} by {amount:g}%"))
 
         rotation = re.search(r"rotate(?:\s+(?:the\s+)?(?:bottle|object|model|item|it|this\s+\w+))?\s+(-?\d+(?:\.\d+)?)\s*(?:degrees?|deg)?", text)
         if rotation:
             axis_match = re.search(r"(?:around|on)\s+(?:the\s+)?([xyz])(?:\s*axis)?", text)
-            axis = {"x": 0, "y": 1, "z": 2}.get(axis_match.group(1) if axis_match else "z", 2)
+            axis = {"x": 0, "y": 1, "z": 2}.get(axis_match.group(1) if axis_match else frame.up_name, frame.up)
             angle = float(rotation.group(1))
             operations.append(StructuredOperation("rotate", axis, angle, f"rotate {angle:g} degrees around {'xyz'[axis]}"))
 
-        directions = {"right": (0, 1), "left": (0, -1), "back": (1, 1), "forward": (1, -1), "up": (2, 1), "down": (2, -1)}
+        # "back" is +depth in the legacy frame; in glTF the viewer looks down -Z, so "back" is -Z (away from the camera).
+        depth_sign = 1 if frame.legacy else -1
+        directions = {"right": (frame.width, 1), "left": (frame.width, -1), "back": (frame.depth, depth_sign), "forward": (frame.depth, -depth_sign), "up": (frame.up, 1), "down": (frame.up, -1)}
         for word, (axis, sign) in directions.items():
             match = re.search(rf"(?:move|position|shift)(?:\s+(?:the\s+)?(?:bottle|object|model|item|it))?\s+(\d+(?:\.\d+)?)\s*mm\s+{word}", text)
             if match:
@@ -242,9 +255,6 @@ class EditIntentInterpreter:
             )
         return EditIntent(operations)
 
-    @staticmethod
-    def _axis_label(axis: int) -> str:
-        return ("width", "depth", "height")[axis]
 
 
 class DeterministicMeshEditor:
@@ -252,16 +262,16 @@ class DeterministicMeshEditor:
         self.features = FeatureEditingProvider()
         self.interpreter = EditIntentInterpreter()
 
-    def apply(self, mesh: trimesh.Trimesh, prompt: str, scale_status: str = "unknown", feature_metadata: dict | None = None, base_restore_mesh: trimesh.Trimesh | None = None) -> EditResult:
+    def apply(self, mesh: trimesh.Trimesh, prompt: str, scale_status: str = "unknown", feature_metadata: dict | None = None, base_restore_mesh: trimesh.Trimesh | None = None, frame: AxisFrame = LEGACY_Z_UP) -> EditResult:
         text = prompt.strip()
         if not text:
             raise UnsupportedEditError("Enter an editing instruction.")
-        feature_result = self.features.apply(mesh, text, scale_status=scale_status, feature_metadata=feature_metadata, base_restore_mesh=base_restore_mesh)
+        feature_result = self.features.apply(mesh, text, scale_status=scale_status, feature_metadata=feature_metadata, base_restore_mesh=base_restore_mesh, frame=frame)
         if feature_result:
             return feature_result
 
         result = mesh.copy()
-        intent = self.interpreter.interpret(result, text)
+        intent = self.interpreter.interpret(result, text, frame)
         physical_operations = {"set_dimension", "increase_dimension", "translate"}
         if scale_status != "calibrated" and any(operation.kind in physical_operations for operation in intent.operations):
             raise ClarificationRequiredError("Calibrate the model with one known measurement before using millimeter dimensions or positions.")
@@ -300,8 +310,9 @@ class DeterministicMeshEditor:
         return EditResult(result, "geometry", "; ".join(descriptions).capitalize() + ".", descriptions)
 
 
-def validate_for_print(mesh: trimesh.Trimesh, scale_status: str = "unknown") -> dict:
+def validate_for_print(mesh: trimesh.Trimesh, scale_status: str = "unknown", frame: AxisFrame = LEGACY_Z_UP) -> dict:
     extents = [round(float(value), 2) for value in mesh.extents]
+    labelled = frame.dimensions(extents)
     parts = list(mesh.split(only_watertight=False))
     volume_orientation = 1 if mesh.volume >= 0 else -1
     body_count = sum(1 for part in parts if float(part.volume) * volume_orientation > 1e-12)
@@ -339,8 +350,10 @@ def validate_for_print(mesh: trimesh.Trimesh, scale_status: str = "unknown") -> 
             "faces": int(len(mesh.faces)),
         },
         "scale_status": scale_status,
-        "dimensions_mm": {"width": extents[0], "depth": extents[1], "height": extents[2]} if scale_status == "calibrated" else None,
-        "dimensions_model_units": {"width": extents[0], "depth": extents[1], "height": extents[2]} if scale_status != "calibrated" else None,
+        "axis_convention": frame.convention,
+        "up_axis": frame.up_name,
+        "dimensions_mm": labelled if scale_status == "calibrated" else None,
+        "dimensions_model_units": labelled if scale_status != "calibrated" else None,
         "minimum_feature_thickness_mm": None,
         "minimum_feature_thickness_status": "not_measured",
         "warnings": warnings,

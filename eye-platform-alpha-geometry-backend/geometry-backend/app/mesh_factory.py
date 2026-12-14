@@ -11,6 +11,8 @@ from typing import Dict, Iterable, List, Tuple
 import numpy as np
 import trimesh
 
+from .axes import Y_UP, manufacturing_copy
+
 Vector3 = Tuple[float, float, float]
 
 SHAPE_PRESETS: Dict[str, Tuple[float, float, float, Tuple[float, float, float, float]]] = {
@@ -145,8 +147,12 @@ def _parametric_mesh(label: str, prompt: str | None = None) -> trimesh.Trimesh:
     if preset in {"bottle", "cup"} or "cylinder" in lowered:
         radius = max(width, depth) / 2
         if "hole" in lowered:
-            return trimesh.creation.annulus(r_min=max(2.0, radius * 0.28), r_max=radius, height=height, sections=64)
-        return trimesh.creation.cylinder(radius=radius, height=height, sections=64)
+            mesh = trimesh.creation.annulus(r_min=max(2.0, radius * 0.28), r_max=radius, height=height, sections=64)
+        else:
+            mesh = trimesh.creation.cylinder(radius=radius, height=height, sections=64)
+        # trimesh builds cylinders along Z; procedural output is glTF Y-up like every other model, so stand it up on Y.
+        mesh.apply_transform(trimesh.transformations.rotation_matrix(-np.pi / 2, (1, 0, 0)))
+        return mesh
     mesh = trimesh.creation.box(extents=(width, height, depth))
     if "round the edges" in lowered or "rounded edges" in lowered or "fillet" in lowered:
         mesh = mesh.subdivide()
@@ -169,13 +175,14 @@ def normalize_and_validate(mesh: trimesh.Trimesh, center: bool = True) -> trimes
     return result
 
 
-def export_trimesh(mesh: trimesh.Trimesh, label: str, models_dir: Path, center: bool = True) -> Tuple[str, Path]:
+def export_trimesh(mesh: trimesh.Trimesh, label: str, models_dir: Path, center: bool = True, stl_frame=None) -> Tuple[str, Path]:
+    """Write a GLB in the mesh's own (glTF Y-up) frame plus an STL. With ``stl_frame`` the STL is rotated to Z-up for slicers."""
     models_dir.mkdir(parents=True, exist_ok=True)
     filename = f"{slugify(label)}-{str(int(time.time() * 1000))[-7:]}.glb"
     path = models_dir / filename
     normalized = normalize_and_validate(mesh, center=center)
     normalized.export(path, file_type="glb")
-    normalized.export(path.with_suffix(".stl"), file_type="stl")
+    (manufacturing_copy(normalized, stl_frame) if stl_frame is not None else normalized).export(path.with_suffix(".stl"), file_type="stl")
     return filename, path
 
 
@@ -185,4 +192,4 @@ def export_glb(label: str, models_dir: Path, prompt: str | None = None) -> Tuple
     suffix = str(int(time.time() * 1000))[-7:]
     filename = f"{slug}-{suffix}.glb"
     path = models_dir / filename
-    return export_trimesh(_parametric_mesh(label, prompt), label, models_dir)
+    return export_trimesh(_parametric_mesh(label, prompt), label, models_dir, stl_frame=Y_UP)

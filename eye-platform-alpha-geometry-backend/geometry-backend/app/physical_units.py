@@ -8,6 +8,7 @@ from pathlib import Path
 
 import trimesh
 
+from .axes import LEGACY_Z_UP, AxisFrame, frame_for, manufacturing_copy
 from .mesh_factory import normalize_and_validate, slugify
 
 
@@ -25,7 +26,7 @@ UNIT_TO_MM = {
     "meter": 1000.0,
     "meters": 1000.0,
 }
-AXIS_NAMES = {"width": 0, "wide": 0, "depth": 1, "deep": 1, "height": 2, "high": 2, "tall": 2}
+DIMENSION_NAMES = {"width": "width", "wide": "width", "depth": "depth", "deep": "depth", "height": "height", "high": "height", "tall": "height"}
 
 
 @dataclass(frozen=True)
@@ -36,8 +37,15 @@ class ScaleMetadata:
     calibrated_axis: str | None = None
     calibrated_value_mm: float | None = None
     source_measurement: str | None = None
-    # Axis (x/y/z) confirmed to point up. None = unknown; calibration then keeps the legacy Z-is-height convention.
+    # Mesh axis (y/z) that means "height". None = recorded before Phase 3.1; see app.axes.resolve_frame.
     up_axis: str | None = None
+
+    @property
+    def frame(self) -> AxisFrame:
+        return frame_for(self)
+
+    def with_up_axis(self, up_axis: str | None) -> "ScaleMetadata":
+        return ScaleMetadata(**{**asdict(self), "up_axis": up_axis})
 
 
 def metadata_path(model_path: Path) -> Path:
@@ -60,7 +68,9 @@ def load_scale_metadata(model_path: Path) -> ScaleMetadata:
         return ScaleMetadata()
 
 
-def parse_known_measurement(text: str) -> tuple[int, str, float]:
+def parse_known_measurement(text: str, frame: AxisFrame | None = None) -> tuple[int, str, float]:
+    """Return (mesh axis index, dimension name, value in mm). The index depends on the model's axis frame."""
+    frame = frame or LEGACY_Z_UP
     cleaned = text.lower().strip()
     match = re.search(
         r"(\d+(?:\.\d+)?)\s*(mm|millimeters?|cm|centimeters?|inches?|in|m|meters?)\s*(?:in\s+)?(?:total\s+)?(width|wide|depth|deep|height|high|tall)",
@@ -79,8 +89,8 @@ def parse_known_measurement(text: str) -> tuple[int, str, float]:
     value_mm = value * UNIT_TO_MM[unit]
     if not 0.1 <= value_mm <= 100000:
         raise ValueError("The known measurement must be between 0.1 mm and 100 m.")
-    axis = AXIS_NAMES[word]
-    return axis, ("width", "depth", "height")[axis], value_mm
+    dimension = DIMENSION_NAMES[word]
+    return frame.index(dimension), dimension, value_mm
 
 
 def mesh_from_glb_for_edit(model_path: Path, metadata: ScaleMetadata) -> trimesh.Trimesh:
@@ -88,6 +98,14 @@ def mesh_from_glb_for_edit(model_path: Path, metadata: ScaleMetadata) -> trimesh
     if metadata.status == "calibrated":
         mesh.apply_scale(1000.0)
     return mesh
+
+
+def write_stl(mesh: trimesh.Trimesh, stl_path: Path, frame: AxisFrame, scale: float = 1.0) -> None:
+    """Manufacturing export: Z-up STL in the mesh's units multiplied by ``scale`` (callers pass 1000 for metres->mm)."""
+    stl_mesh = manufacturing_copy(mesh, frame)
+    if scale != 1.0:
+        stl_mesh.apply_scale(scale)
+    stl_mesh.export(stl_path, file_type="stl")
 
 
 def export_manufacturing_mesh(mesh_mm: trimesh.Trimesh, label: str, models_dir: Path, metadata: ScaleMetadata, center: bool = False) -> tuple[str, Path]:
@@ -98,26 +116,26 @@ def export_manufacturing_mesh(mesh_mm: trimesh.Trimesh, label: str, models_dir: 
     glb_mesh = normalized_mm.copy()
     glb_mesh.apply_scale(0.001)
     glb_mesh.export(glb_path, file_type="glb")
-    normalized_mm.export(glb_path.with_suffix(".stl"), file_type="stl")
+    write_stl(normalized_mm, glb_path.with_suffix(".stl"), metadata.frame)
     save_scale_metadata(glb_path, metadata)
     return filename, glb_path
 
 
 def calibrate_mesh(source_glb: Path, measurement: str) -> tuple[trimesh.Trimesh, ScaleMetadata]:
     raw = trimesh.load(source_glb, force="mesh")
-    axis, axis_name, value_mm = parse_known_measurement(measurement)
     previous = load_scale_metadata(source_glb)
-    if previous.up_axis == "y" and axis in (1, 2):
-        axis = 3 - axis  # confirmed Y-up model: height is Y, depth is Z
+    frame = previous.frame
+    axis, axis_name, value_mm = parse_known_measurement(measurement, frame)
     current = float(raw.extents[axis])
     if current <= 0:
         raise ValueError(f"The model has no measurable {axis_name}.")
     raw.apply_scale(value_mm / current)
+    # The frame used for this calibration is recorded explicitly so it is never guessed again later.
     metadata = ScaleMetadata(
         status="calibrated",
         calibrated_axis=axis_name,
         calibrated_value_mm=round(value_mm, 6),
         source_measurement=measurement.strip(),
-        up_axis=previous.up_axis,
+        up_axis=frame.up_name,
     )
     return raw, metadata

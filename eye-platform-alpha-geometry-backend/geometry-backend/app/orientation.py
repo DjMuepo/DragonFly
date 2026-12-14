@@ -1,8 +1,9 @@
 """Conservative orientation suggestions, ground alignment and centring.
 
-Coordinate conventions (audited, see docs): provider GLBs and the viewer are glTF Y-up. The legacy editor and
-calibration treat axis index 2 (Z) as "height" (CAD convention). Orientation here never guesses silently:
-every rotation needs user confirmation, and scale is never altered (rotations/translations only).
+Coordinate conventions: provider GLBs and the viewer are glTF Y-up; see ``app.axes`` for how legacy Z-up calibrated
+models are kept. ``apply_orientation`` always yields a Y-up model (the chosen direction becomes +Y), which is why the
+caller records ``up_axis="y"`` afterwards. Orientation never guesses silently: every rotation needs user confirmation,
+and scale is never altered (rotations/translations only).
 """
 from __future__ import annotations
 

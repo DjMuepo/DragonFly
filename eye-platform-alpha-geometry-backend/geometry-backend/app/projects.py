@@ -71,10 +71,12 @@ class ProjectService:
             return
         if not metadata_path(path).is_file():
             calibration = _loads(revision["calibration_json"])
+            stored = (_loads(revision["metadata_json"]) or {}).get("result", {}) or {}
+            up_axis = stored.get("up_axis") if stored.get("up_axis") in ("y", "z") else None
             if revision["scale_status"] == "calibrated" and calibration:
-                save_scale_metadata(path, ScaleMetadata(status="calibrated", calibrated_axis=calibration.get("axis"), calibrated_value_mm=calibration.get("value_mm"), source_measurement=calibration.get("source_measurement")))
+                save_scale_metadata(path, ScaleMetadata(status="calibrated", calibrated_axis=calibration.get("axis"), calibrated_value_mm=calibration.get("value_mm"), source_measurement=calibration.get("source_measurement"), up_axis=up_axis))
             else:
-                save_scale_metadata(path, ScaleMetadata())
+                save_scale_metadata(path, ScaleMetadata(up_axis=up_axis))
         features = (_loads(revision["metadata_json"]) or {}).get("features")
         feature_path = path.with_suffix(".features.json")
         if features and not feature_path.is_file():

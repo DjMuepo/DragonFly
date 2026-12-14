@@ -13,6 +13,7 @@ import tempfile
 import time
 from pathlib import Path
 
+import numpy as np
 import trimesh
 from PIL import Image
 
@@ -44,6 +45,7 @@ def fake_reconstruct(request, models_dir, allow_procedural_fallback=False):
         raise RuntimeError("mock provider failure")
     from app.mesh_factory import export_trimesh
     mesh = trimesh.creation.cylinder(radius=0.03, height=0.1, sections=48)
+    mesh.apply_transform(trimesh.transformations.rotation_matrix(-np.pi / 2, (1, 0, 0)))  # glTF Y-up like real providers
     name, path = export_trimesh(mesh, request.label, models_dir)
     return ReconstructionOutput(engine="replicate-remote-gpu", model_name=name, model_path=path, stl_name=path.with_suffix(".stl").name, stl_path=path.with_suffix(".stl"), detected_family="bottle", notes="mock", provider_kind="ai", validation=None, reconstruction_quality={"status": "warning", "fidelity_verified": False, "warnings": ["mock warning"], "limitation": "mock"})
 
@@ -216,11 +218,12 @@ def run_all():
     stl_response = client.get(rev["stl_url"], headers=auth(token_a))
     assert stl_response.status_code == 200
     stl = trimesh.load(io.BytesIO(stl_response.content), file_type="stl", force="mesh")
-    assert abs(stl.extents[2] - 180) < 0.01, "STL export must stay in millimetres"
+    assert abs(stl.extents[2] - 180) < 0.01, "STL export must stay in millimetres and Z-up for slicers"
     glb_response = client.get(rev["model_url"], headers=auth(token_a))
     assert glb_response.status_code == 200
     glb2 = trimesh.load(io.BytesIO(glb_response.content), file_type="glb", force="mesh")
-    assert abs(glb2.extents[2] - 0.18) < 1e-5
+    assert abs(glb2.extents[1] - 0.18) < 1e-5, "GLB stays glTF Y-up in metres"
+    assert rev["validation"]["axis_convention"] == "y_up"
     verify = client.post(f"/v1/projects/{project_id}/verify", headers=auth(token_a)).json()
     assert verify["ok"] and any(a["kind"] == "source_image" for a in verify["artifacts"])
 
