@@ -1,0 +1,234 @@
+"""Phase 3.1 corrective sprint: geometry-analysis concurrency regression.
+
+Reproduces the staging failure (analysis and quality-report issued together -> one of them 429) against the real
+semaphore, then verifies the corrected contract:
+  * still exactly one heavy task at a time (memory protection unchanged),
+  * brief overlaps are absorbed by a short bounded wait, excess callers get 429 **with** Retry-After and a
+    ``retry_after_seconds`` field,
+  * the slot is released after success, after a failure and after a client disconnect mid-request,
+  * the overlay GLB names one node/material per listed component (tap-to-select on web),
+  * cleanup of the detached debris persists a new revision and the previous revision is restorable (undo).
+Uses a bottle mesh with detached debris, scaled to a realistic face count so requests genuinely overlap.
+Run: EYE_DATA_DIR=$(mktemp -d) PYTHONPATH=. python tests/geometry_concurrency_test.py
+"""
+import io, json, os, socket, struct, sys, tempfile, threading, time, urllib.error, urllib.request
+from pathlib import Path
+
+DATA_DIR = tempfile.mkdtemp(prefix="dragonfly-concurrency-")
+os.environ.update(EYE_DATA_DIR=DATA_DIR, EYE_STORAGE_DURABLE="1", EYE_SIGNING_SECRET="test-signing-secret",
+                  EYE_DAILY_RECONSTRUCTION_QUOTA_PER_USER="50", EYE_DAILY_RECONSTRUCTION_QUOTA_PER_GUEST="50")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import numpy as np, trimesh
+from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw
+import app.runtime as runtime
+runtime.migrate_legacy_storage = lambda settings: {"copied_files": 0, "conflicts": 0, "database_copied": False}
+import app.main as main
+import app.geometry_analysis as ga
+import app.intelligence_routes as ir
+from app.providers import ReconstructionOutput
+import geometry_fixtures as fx
+
+PROVIDER_CALLS: list[str] = []
+
+
+def realistic_bottle_with_debris() -> trimesh.Trimesh:
+    """Like ``fx.bottle_with_debris`` (one body + the same 2 detached specks) but ~80k faces, like a staging model."""
+    body = trimesh.creation.icosphere(subdivisions=6, radius=0.35)
+    body.apply_scale([1.0, 1.0, 2.3])
+    parts = [body]
+    for offset in ([1.2, 0.4, 0.2], [-1.0, -0.6, 0.9]):
+        speck = trimesh.creation.icosphere(subdivisions=1, radius=0.02)
+        speck.apply_translation(offset)
+        parts.append(speck)
+    return trimesh.util.concatenate(parts)
+
+
+class FakeProvider:
+    name = "replicate-remote-gpu"
+
+
+def fake_reconstruct(request, models_dir, allow_procedural_fallback=False):
+    PROVIDER_CALLS.append(request.job_id)
+    path = models_dir / f"concurrency-{len(PROVIDER_CALLS)}.glb"
+    mesh = realistic_bottle_with_debris()
+    mesh.export(path); mesh.export(path.with_suffix(".stl"))
+    return ReconstructionOutput(engine="replicate-remote-gpu", model_name=path.name, model_path=path, stl_name=path.with_suffix(".stl").name, stl_path=path.with_suffix(".stl"), detected_family="bottle", notes="mock", provider_kind="ai")
+
+
+main.reconstruct = fake_reconstruct
+main.select_provider = lambda: FakeProvider()
+client = TestClient(main.app)
+
+
+def auth(t): return {"Authorization": f"Bearer {t}"}
+def key(): return {"Idempotency-Key": f"k{time.time_ns()}"}
+def name_of(url): return Path(url.split("?")[0]).name
+def photo():
+    img = Image.new("RGB", (640, 480), (235, 235, 235)); ImageDraw.Draw(img).ellipse([200, 120, 440, 400], fill=(180, 40, 40))
+    b = io.BytesIO(); img.save(b, "JPEG", quality=92); return b.getvalue()
+def wait(job_id, token):
+    for _ in range(600):
+        p = client.get(f"/v1/geometry/jobs/{job_id}", headers=auth(token)).json()
+        if p["status"] in ("done", "error"): return p
+        time.sleep(0.05)
+    raise AssertionError("timeout")
+def parallel(calls):
+    """Run ``calls`` (name -> thunk returning a Response) at the same time; return {name: (status, retry_after, json)}."""
+    out, lock, go = {}, threading.Lock(), threading.Barrier(len(calls))
+    def one(name, thunk):
+        go.wait()
+        res = thunk()
+        with lock: out[name] = (res.status_code, res.headers.get("retry-after"), res.json() if res.headers.get("content-type", "").startswith("application/json") else None)
+    threads = [threading.Thread(target=one, args=item) for item in calls.items()]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    return out
+
+
+token = client.post("/v1/auth/signup", json={"email": "concurrency@example.com", "password": "correct horse battery", "name": "c"}).json()["token"]
+H = auth(token)
+gen = wait(client.post("/v1/geometry/generate-from-image", headers=H, data={"label": "bottle"}, files={"image": ("a.jpg", photo(), "image/jpeg")}).json()["job_id"], token)
+assert gen["status"] == "done", gen
+project, url0, rev0 = gen["result"]["project_id"], gen["result"]["model_url"], gen["result"]["revision_id"]
+m0 = name_of(url0)
+paid_calls_after_generation = len(PROVIDER_CALLS)
+A = f"/v1/projects/{project}/models/{m0}/analysis"
+Q = f"/v1/projects/{project}/models/{m0}/quality-report"
+P = f"/v1/projects/{project}/models/{m0}/components/preview.glb"
+PLAN = f"/v1/projects/{project}/models/{m0}/components/plan"
+
+first = client.get(A, headers=H); assert first.status_code == 200, first.text
+analysis = first.json()
+assert analysis["summary"]["faces"] > 50_000 and analysis["summary"]["component_count"] == 3, analysis["summary"]
+debris = analysis["recommended_remove_ids"]; assert len(debris) == 2, analysis["components"]
+solo_ms = analysis["processing_ms"]
+print(f"fixture: {analysis['summary']['faces']} faces, 3 components, 2 flagged as debris, single analysis {solo_ms} ms")
+
+# ---------------------------------------------------------------- 1. the staging regression, against the real guard
+# Before the fix the second of two simultaneous requests was rejected immediately (no Retry-After). With the bounded
+# wait both now succeed when the first finishes within the wait window.
+both = parallel({"analysis": lambda: client.get(A, headers=H), "quality-report": lambda: client.get(Q, headers=H)})
+assert {code for code, _, _ in both.values()} == {200}, both
+print(f"simultaneous analysis + quality-report: {[(k, v[0]) for k, v in both.items()]} (bounded wait absorbed the overlap)")
+
+# With the wait disabled the old behaviour is visible: one request wins, the other is told to retry after N seconds.
+original_wait = ir.HEAVY_WAIT_SECONDS
+ir.HEAVY_WAIT_SECONDS = 0.0
+try:
+    strict = parallel({"analysis": lambda: client.get(A, headers=H), "quality-report": lambda: client.get(Q, headers=H)})
+finally:
+    ir.HEAVY_WAIT_SECONDS = original_wait
+codes = sorted(v[0] for v in strict.values())
+assert codes == [200, 429], strict
+busy = next(v for v in strict.values() if v[0] == 429)
+assert busy[1] and int(busy[1]) >= 1, f"429 must carry Retry-After: {busy}"
+assert busy[2]["detail"]["code"] == "busy" and busy[2]["detail"]["retry_after_seconds"] == int(busy[1]), busy
+print(f"strict mode reproduces the staging 429 and now advertises Retry-After={busy[1]}s")
+
+# ---------------------------------------------------------------- 2. still one heavy task at a time; burst is bounded
+original_analyze = ga.analyze_mesh
+running, peak, counter_lock = 0, 0, threading.Lock()
+def counting_analyze(*a, **k):
+    global running, peak
+    with counter_lock:
+        running += 1; peak = max(peak, running)
+    try:
+        time.sleep(0.3)
+        return original_analyze(*a, **k)
+    finally:
+        with counter_lock: running -= 1
+ga.analyze_mesh = counting_analyze
+try:
+    burst = parallel({f"r{i}": (lambda: client.get(A, headers=H)) for i in range(6)})
+finally:
+    ga.analyze_mesh = original_analyze
+burst_codes = sorted(v[0] for v in burst.values())
+assert peak == 1, f"heavy work must never overlap (peak {peak})"
+assert burst_codes.count(200) >= 1 and burst_codes.count(429) >= 1 and set(burst_codes) <= {200, 429}, burst_codes
+assert burst_codes.count(200) <= 1 + ir.HEAVY_MAX_WAITERS, f"at most 1 running + {ir.HEAVY_MAX_WAITERS} waiting may succeed: {burst_codes}"
+assert all(v[1] for v in burst.values() if v[0] == 429), "every 429 carries Retry-After"
+assert ir.HEAVY._value == 1 and ir._WAITERS == 0, "slot and waiter count fully released after the burst"
+print(f"burst of 6: {burst_codes}, peak concurrent heavy tasks = {peak}")
+
+# ---------------------------------------------------------------- 3. release after failure
+bad = client.get(f"{P}?highlight=bogus", headers=H); assert bad.status_code == 422, bad.text
+assert client.get(A, headers=H).status_code == 200 and ir.HEAVY._value == 1, "slot released after a failed request"
+
+# ---------------------------------------------------------------- 4. release after a client disconnect (real server)
+import uvicorn
+sock = socket.socket(); sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1]; sock.close()
+server = uvicorn.Server(uvicorn.Config(main.app, host="127.0.0.1", port=port, log_level="error"))
+server_thread = threading.Thread(target=server.run, daemon=True); server_thread.start()
+for _ in range(100):
+    if server.started: break
+    time.sleep(0.05)
+assert server.started, "uvicorn did not start"
+def slow_for_disconnect(*a, **k):
+    time.sleep(0.8)
+    return original_analyze(*a, **k)
+ga.analyze_mesh = slow_for_disconnect
+try:
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{A}", headers=H)
+    started = time.time()
+    try:
+        urllib.request.urlopen(request, timeout=0.2)
+        raise AssertionError("the client was supposed to give up")
+    except (urllib.error.URLError, socket.timeout, TimeoutError):
+        pass
+    gave_up_after = time.time() - started
+    assert gave_up_after < 0.6, f"client should have disconnected early ({gave_up_after:.2f}s)"
+    # The abandoned request is still running server-side; it must finish and release the slot on its own.
+    deadline = time.time() + 5
+    while time.time() < deadline and ir.HEAVY._value != 1:
+        time.sleep(0.05)
+    assert ir.HEAVY._value == 1, "slot must be released after the abandoned request completes"
+finally:
+    ga.analyze_mesh = original_analyze
+after = urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}{A}", headers=H), timeout=30)
+assert after.status == 200
+server.should_exit = True; server_thread.join(timeout=10)
+print("slot released after failure and after a mid-request client disconnect")
+
+# ---------------------------------------------------------------- 5. overlay GLB is pickable per component
+overlay = client.get(f"{P}?highlight={debris[0]}&flagged=true", headers=H)
+assert overlay.status_code == 200 and overlay.headers["content-type"] == "model/gltf-binary"
+glb = overlay.content
+length = struct.unpack("<I", glb[12:16])[0]; gltf = json.loads(glb[20:20 + length])
+material_names = {m.get("name") for m in gltf["materials"]}
+node_names = {n.get("name") for n in gltf["nodes"]}
+listed_ids = {c["id"] for c in analysis["components"]}
+assert listed_ids <= material_names and listed_ids <= node_names, (material_names, node_names)
+colour = {m["name"]: [round(v, 2) for v in m["pbrMetallicRoughness"]["baseColorFactor"]] for m in gltf["materials"]}
+assert colour[debris[0]] == [0.98, 0.8, 0.08, 1.0], colour  # highlighted = yellow
+assert colour[debris[1]] == [0.96, 0.55, 0.16, 1.0], colour  # flagged = orange
+back = trimesh.load(io.BytesIO(glb), file_type="glb")
+assert sum(len(g.faces) for g in back.geometry.values()) == analysis["summary"]["faces"], "overlay keeps every face"
+result = client.get(f"{P}?mode=result&remove={','.join(debris)}", headers=H); assert result.status_code == 200
+print(f"overlay GLB: {len(gltf['materials'])} named materials/nodes, highlight + flagged colours correct, result preview OK")
+
+# ---------------------------------------------------------------- 6. plan -> cleanup -> new revision -> undo
+plan = client.get(f"{PLAN}?remove={','.join(debris)}", headers=H).json()
+assert plan["ok"] and sorted(plan["removed_component_ids"]) == sorted(debris) and plan["original_recoverable"] and not plan["requires_large_removal_confirmation"], plan
+r = client.post("/v1/geometry/cleanup", headers={**H, **key()}, json={"label": "bottle", "model_url": url0, "project_id": project, "base_revision_id": rev0, "component_ids": debris, "action": "remove", "confirm": True})
+assert r.status_code == 202, r.text
+done = wait(r.json()["job_id"], token); assert done["status"] == "done", done
+cleaned_url = done["result"]["model_url"]; cleaned = name_of(cleaned_url)
+assert cleaned != m0 and done["result"]["revision_seq"] == 1
+view = client.get(f"/v1/projects/{project}", headers=H).json()["project"]
+assert view["revision_count"] == 2 and view["cursor_index"] == 1, (view["revision_count"], view["cursor_index"])
+assert client.get(f"/v1/projects/{project}/models/{cleaned}/analysis", headers=H).json()["summary"]["component_count"] == 1
+# original revision is intact and undo (cursor back) works
+assert client.get(A, headers=H).json()["summary"]["component_count"] == 3, "original revision must remain analysable"
+undo = client.put(f"/v1/projects/{project}/cursor", headers=H, json={"index": 0}); assert undo.status_code == 200, undo.text
+assert undo.json()["project"]["cursor_index"] == 0
+assert client.get(f"/v1/projects/{project}", headers=H).json()["project"]["revision_count"] == 2, "undo keeps the cleaned revision for redo"
+# stale base revision is refused
+stale = client.post("/v1/geometry/cleanup", headers={**H, **key()}, json={"label": "bottle", "model_url": cleaned_url, "project_id": project, "base_revision_id": rev0, "component_ids": debris, "action": "remove", "confirm": True})
+assert stale.status_code == 409 and stale.json()["detail"]["code"] == "revision_stale", stale.text
+assert ir.HEAVY._value == 1 and ir._WAITERS == 0
+assert len(PROVIDER_CALLS) == paid_calls_after_generation, "no intelligence endpoint may call the provider"
+caps = client.get("/v1/geometry/capabilities").json()
+assert "busy_retry_after" in caps["features"] and caps["concurrency"]["heavy_slots"] == 1
+print("cleanup persisted revision 1, undo restored cursor 0, stale base refused, no paid calls")
+print("geometry_concurrency_test OK")
