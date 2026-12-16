@@ -6,6 +6,7 @@ import { AiMeshEditor } from '../../src/components/AiMeshEditor';
 import { GeometryPanel } from '../../src/components/GeometryPanel';
 import { ProjectPanel } from '../../src/components/ProjectPanel';
 import { fetchProjectArtifact, isProjectArtifact, openArtifact } from '../../src/lib/artifactClient';
+import { dispatchViewerPick, isTap, pickFromViewer } from '../../src/lib/componentPick';
 import { getProject } from '../../src/lib/projectsApi';
 
 function WebGlbViewer({ url, token, overrideSource }: { url: string; token?: string; overrideSource?: string }) {
@@ -72,6 +73,23 @@ function WebGlbViewer({ url, token, overrideSource }: { url: string; token?: str
       viewer.removeEventListener('load', loaded);
       viewer.removeEventListener('error', failed);
     };
+  }, [modelSource]);
+
+  // Tap (not drag) on the model: report the material under the pointer so the geometry panel can select that part.
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer || !modelSource) return;
+    let start: { x: number; y: number } | null = null;
+    const down = (event: PointerEvent) => { start = { x: event.clientX, y: event.clientY }; };
+    const up = (event: PointerEvent) => {
+      const tapped = isTap(start, { x: event.clientX, y: event.clientY });
+      start = null;
+      if (!tapped) return;
+      dispatchViewerPick(pickFromViewer(viewer, event.clientX, event.clientY));
+    };
+    viewer.addEventListener('pointerdown', down);
+    viewer.addEventListener('pointerup', up);
+    return () => { viewer.removeEventListener('pointerdown', down); viewer.removeEventListener('pointerup', up); };
   }, [modelSource]);
 
   return (

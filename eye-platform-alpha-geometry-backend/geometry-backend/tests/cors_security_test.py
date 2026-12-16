@@ -2,7 +2,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pathlib import Path
 
-from app.cors import ALLOWED_HEADERS, ALLOWED_METHODS, install_cors, parse_allowed_origins
+from app.cors import ALLOWED_HEADERS, ALLOWED_METHODS, EXPOSED_HEADERS, install_cors, parse_allowed_origins
 
 PRODUCTION = "https://dragonfly-frontend.onrender.com"
 LOCAL = "http://localhost:8081"
@@ -65,6 +65,10 @@ disallowed_header = client.options(
     },
 )
 assert disallowed_header.status_code == 400
+exposed = client.get("/resource", headers={"Origin": PRODUCTION})
+assert exposed.status_code == 200 and exposed.headers["access-control-allow-origin"] == PRODUCTION
+assert "retry-after" in {h.strip().lower() for h in exposed.headers["access-control-expose-headers"].split(",")}, "web client must be able to read Retry-After on 429"
+assert {h.lower() for h in EXPOSED_HEADERS} == {"retry-after"}
 simple = client.get("/resource", headers={"Origin": "https://evil.example"})
 assert simple.status_code == 403
 assert "access-control-allow-origin" not in simple.headers

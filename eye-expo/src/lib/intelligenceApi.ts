@@ -1,5 +1,6 @@
 import { describeIntelligenceError, modelPath } from './intelligenceUtils';
 import { authHeaders, getGeometryApiBase, GeometryRequestError, newIdempotencyKey, timedFetch, waitForGeometryJob, type GeometryResponse } from './geometryApi';
+import { parseRetryAfter } from './geometryQueue';
 
 export type PhotoFinding = { code: string; level: 'info' | 'warn'; message: string; action: string };
 export type PhotoCheck = {
@@ -36,7 +37,9 @@ export type QualityReport = {
 async function parse(res: Response) {
   if (res.ok) return res;
   const body = await res.json().catch(() => ({}));
-  throw new GeometryRequestError(describeIntelligenceError(res.status, body), res.status, typeof body?.detail === 'object' ? body.detail?.code : undefined);
+  const code = typeof body?.detail === 'object' ? body.detail?.code : undefined;
+  const retryAfterMs = res.status === 429 || code === 'busy' ? parseRetryAfter(res.headers.get('Retry-After'), body) : undefined;
+  throw new GeometryRequestError(describeIntelligenceError(res.status, body), res.status, code, retryAfterMs);
 }
 
 export async function checkPhoto(source: Blob | { uri: string }, signal?: AbortSignal): Promise<PhotoCheck> {

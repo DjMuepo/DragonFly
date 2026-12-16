@@ -9,6 +9,8 @@ from starlette.responses import JSONResponse
 
 ALLOWED_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
 ALLOWED_HEADERS = ["Authorization", "Content-Type", "Idempotency-Key"]
+# Browsers hide response headers from cross-origin scripts unless exposed; the web client reads Retry-After on 429.
+EXPOSED_HEADERS = ["Retry-After"]
 
 
 class OriginGuardMiddleware:
@@ -52,6 +54,7 @@ def install_cors(app: FastAPI, allowed_origins: list[str] | None = None) -> list
         allow_credentials=False,
         allow_methods=ALLOWED_METHODS,
         allow_headers=ALLOWED_HEADERS,
+        expose_headers=EXPOSED_HEADERS,
         max_age=600,
     )
     return origins

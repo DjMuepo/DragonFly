@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import threading
 import time
 from io import BytesIO
@@ -19,6 +20,7 @@ import trimesh
 from fastapi import BackgroundTasks, Depends, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from . import geometry_analysis as ga
 from . import image_intelligence as ii
@@ -30,7 +32,49 @@ from .projects import ProjectError
 from .providers import ReconstructionOutput, provider_capabilities
 
 HEAVY = threading.Semaphore(1)
+# One heavy geometry task at a time keeps the 512 MB instance safe. Instead of rejecting every overlapping request
+# immediately, a few callers may wait briefly for the slot (they hold no mesh memory while waiting); anything beyond
+# that is told to retry after a short, explicit delay so clients can back off without guessing.
+HEAVY_WAIT_SECONDS = float(os.environ.get("EYE_GEOMETRY_BUSY_WAIT_SECONDS", "1.5"))
+HEAVY_MAX_WAITERS = int(os.environ.get("EYE_GEOMETRY_BUSY_MAX_WAITERS", "2"))
+HEAVY_RETRY_AFTER_SECONDS = int(os.environ.get("EYE_GEOMETRY_BUSY_RETRY_AFTER_SECONDS", "2"))
+_WAITERS = 0
+_WAITERS_LOCK = threading.Lock()
 PHOTO_MAX_BYTES_FALLBACK = 12 * 1024 * 1024
+
+
+def acquire_heavy(wait_seconds: float | None = None) -> bool:
+    """Take the heavy slot, waiting at most ``wait_seconds`` if at most ``HEAVY_MAX_WAITERS`` are already waiting."""
+    global _WAITERS
+    if HEAVY.acquire(blocking=False):
+        return True
+    wait = HEAVY_WAIT_SECONDS if wait_seconds is None else wait_seconds
+    if wait <= 0:
+        return False
+    with _WAITERS_LOCK:
+        if _WAITERS >= HEAVY_MAX_WAITERS:
+            return False
+        _WAITERS += 1
+    try:
+        return HEAVY.acquire(timeout=wait)
+    finally:
+        with _WAITERS_LOCK:
+            _WAITERS -= 1
+
+
+def busy_retry_after() -> int:
+    with _WAITERS_LOCK:
+        queued = _WAITERS
+    return max(1, HEAVY_RETRY_AFTER_SECONDS * (1 + queued))
+
+
+def raise_busy() -> None:
+    seconds = busy_retry_after()
+    raise HTTPException(
+        status_code=429,
+        detail={"code": "busy", "message": "The server is processing another geometry task. Try again in a moment.", "retry_after_seconds": seconds},
+        headers={"Retry-After": str(seconds)},
+    )
 
 
 class CleanupRequest(BaseModel):
@@ -101,8 +145,8 @@ def install(m) -> None:
         return "+" + metadata.frame.up_name
 
     def guarded(fn):
-        if not HEAVY.acquire(blocking=False):
-            _fail(429, "busy", "The server is processing another geometry task. Try again in a moment.")
+        if not acquire_heavy():
+            raise_busy()
         try:
             return fn()
         except ga.GeometryAnalysisError as error:
@@ -110,6 +154,7 @@ def install(m) -> None:
         except ga.ComponentSelectionError as error:
             _fail(error.status_code, error.code, str(error))
         finally:
+            # Released on success, on any error, and after a client disconnect (the work still runs to completion).
             HEAVY.release()
 
     @app.get("/v1/geometry/capabilities")
@@ -119,7 +164,8 @@ def install(m) -> None:
             "provider": caps,
             "multi_view_inference": caps["multi_view_inference"],
             "note": "The reconstruction provider reads exactly one photo. Extra photos help you pick the best view but do not change the reconstruction." if not caps["multi_view_inference"] else "",
-            "features": ["photo_check", "isolation_preview", "confirmed_crop", "geometry_analysis", "component_cleanup", "cleanup_plan", "orientation", "quality_report", "axis_frame"],
+            "features": ["photo_check", "isolation_preview", "confirmed_crop", "geometry_analysis", "component_cleanup", "cleanup_plan", "orientation", "quality_report", "axis_frame", "busy_retry_after", "component_pick_overlay"],
+            "concurrency": {"heavy_slots": 1, "busy_wait_seconds": HEAVY_WAIT_SECONDS, "busy_max_waiters": HEAVY_MAX_WAITERS, "busy_retry_after_seconds": HEAVY_RETRY_AFTER_SECONDS},
         }
 
     @app.post("/v1/geometry/photo-check")
@@ -145,7 +191,7 @@ def install(m) -> None:
                 "provider": {"max_source_images": caps["max_source_images"], "multi_view_inference": caps["multi_view_inference"], "background": caps["preferred_background"]},
                 "processing_ms": int((time.time() - started) * 1000),
             }
-        return guarded(work)
+        return await run_in_threadpool(guarded, work)
 
     @app.post("/v1/geometry/isolation-preview")
     async def isolation_preview(image: UploadFile = File(...), crop_box: Optional[str] = Form(default=None), mask_background: bool = Form(default=False), auth=Depends(optional_auth)):
@@ -171,7 +217,7 @@ def install(m) -> None:
                 "note": "This is the single image the reconstruction provider would receive. Your original photo is kept unchanged with the project.",
                 "processing_ms": int((time.time() - started) * 1000),
             }
-        return guarded(work)
+        return await run_in_threadpool(guarded, work)
 
     @app.get("/v1/projects/{project_id}/models/{model_name}/analysis")
     def geometry_analysis(project_id: str, model_name: str, auth=Depends(required)):
@@ -214,7 +260,8 @@ def install(m) -> None:
                     ga.validate_component_ids(analysis, highlight_ids)
                 if remove_ids:
                     ga.validate_component_ids(analysis, remove_ids)
-                preview = ga.preview_mesh(loaded.mesh, analysis, highlight_ids, remove_ids, mark_flagged=flagged)
+                # One named node + material per listed component so a web viewer can map a tap back to a component id.
+                preview = ga.preview_scene(loaded.mesh, analysis, highlight_ids, remove_ids, mark_flagged=flagged)
             return Response(preview.export(file_type="glb"), media_type="model/gltf-binary", headers={"Cache-Control": "no-store"})
         return guarded(work)
 

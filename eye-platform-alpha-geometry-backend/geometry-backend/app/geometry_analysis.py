@@ -440,3 +440,51 @@ def preview_mesh(mesh: trimesh.Trimesh, analysis: dict, highlight: list[str], re
     unshared = trimesh.Trimesh(vertices=np.asarray(mesh.vertices)[faces].reshape(-1, 3), faces=np.arange(len(faces) * 3).reshape(-1, 3), process=False)
     unshared.visual = trimesh.visual.ColorVisuals(unshared, face_colors=colours)
     return unshared
+
+
+OVERLAY_NEUTRAL = (196, 202, 214, 255)
+OVERLAY_FLAGGED = (245, 140, 40, 255)
+OVERLAY_HIGHLIGHT = (250, 204, 21, 255)
+OVERLAY_REMOVE = (220, 38, 38, 255)
+OVERLAY_OTHER_NODE = "other_parts"
+
+
+def preview_colours(analysis: dict, highlight: list[str], remove: list[str], mark_flagged: bool) -> dict[str, tuple]:
+    """Colour per component id with the same precedence as ``preview_mesh``: remove > highlight > flagged > neutral."""
+    colours = {cid: OVERLAY_NEUTRAL for cid in analysis["_all_component_ids"]}
+    if mark_flagged:
+        colours.update({cid: OVERLAY_FLAGGED for cid in analysis["recommended_remove_ids"] if cid in colours})
+    colours.update({cid: OVERLAY_HIGHLIGHT for cid in highlight if cid in colours})
+    colours.update({cid: OVERLAY_REMOVE for cid in remove if cid in colours})
+    return colours
+
+
+def preview_scene(mesh: trimesh.Trimesh, analysis: dict, highlight: list[str], remove: list[str], mark_flagged: bool = False) -> trimesh.Scene:
+    """Same overlay as ``preview_mesh`` but as a scene with one node and one material per *listed* component, both named
+    after the component id, so a viewer can map a picked material/node back to the component. Components beyond the
+    listed cap share a single neutral ``other_parts`` node. Face count is preserved. Never persisted."""
+    ids = analysis["_all_component_ids"]
+    labels = analysis["_labels"]
+    colours = preview_colours(analysis, highlight, remove, mark_flagged)
+    listed = {c["id"] for c in analysis["components"]}
+    faces = np.asarray(mesh.faces)
+    vertices = np.asarray(mesh.vertices)
+    scene = trimesh.Scene()
+    listed_positions: list[int] = []
+
+    def add(name: str, mask: np.ndarray, colour) -> None:
+        if not mask.any():
+            return
+        sub_faces = faces[mask]
+        geometry = trimesh.Trimesh(vertices=vertices[sub_faces].reshape(-1, 3), faces=np.arange(len(sub_faces) * 3).reshape(-1, 3), process=False)
+        material = trimesh.visual.material.PBRMaterial(name=name, baseColorFactor=list(colour), metallicFactor=0.0, roughnessFactor=0.9, doubleSided=True)
+        geometry.visual = trimesh.visual.TextureVisuals(material=material)
+        scene.add_geometry(geometry, node_name=name, geom_name=name)
+
+    for position, cid in enumerate(ids):
+        if cid in listed:
+            listed_positions.append(position)
+            add(cid, labels == position, colours[cid])
+    if len(listed_positions) < len(ids):
+        add(OVERLAY_OTHER_NODE, ~np.isin(labels, listed_positions), OVERLAY_NEUTRAL)
+    return scene

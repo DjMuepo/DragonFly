@@ -139,10 +139,13 @@ export class GeometryJobFailed extends Error {
 export class GeometryRequestError extends Error {
   status: number;
   code?: string;
-  constructor(message: string, status: number, code?: string) {
+  /** Server-advertised wait before retrying (from `Retry-After` / `retry_after_seconds`), when supplied. */
+  retryAfterMs?: number;
+  constructor(message: string, status: number, code?: string, retryAfterMs?: number) {
     super(message);
     this.status = status;
     this.code = code;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
