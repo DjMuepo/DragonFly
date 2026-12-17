@@ -8,8 +8,9 @@ import { ProjectPanel } from '../../src/components/ProjectPanel';
 import { fetchProjectArtifact, isProjectArtifact, openArtifact } from '../../src/lib/artifactClient';
 import { dispatchViewerPick, isTap, pickFromViewer } from '../../src/lib/componentPick';
 import { getProject } from '../../src/lib/projectsApi';
+import type { PreviewViewerStatus } from '../../src/lib/cleanupSafety';
 
-function WebGlbViewer({ url, token, overrideSource }: { url: string; token?: string; overrideSource?: string }) {
+function WebGlbViewer({ url, token, overrideSource, onPreviewStatus }: { url: string; token?: string; overrideSource?: string; onPreviewStatus: (source: string, state: PreviewViewerStatus) => void }) {
   const viewerRef = useRef<any>(null);
   const [status, setStatus] = useState('Loading model...');
   const [baseSource, setModelSource] = useState('');
@@ -53,27 +54,43 @@ function WebGlbViewer({ url, token, overrideSource }: { url: string; token?: str
     if (!viewer || !modelSource) return;
     let cancelled = false;
     setStatus('Loading model...');
-    const loaded = () => setStatus('');
-    const failed = () => setStatus('Model unavailable. Return to result and retry generation.');
+    let settled = false;
+    const active = () => !cancelled && viewerRef.current === viewer;
+    const reportPreview = (state: PreviewViewerStatus) => {
+      if (overrideSource === modelSource) onPreviewStatus(modelSource, state);
+    };
+    const loaded = () => {
+      if (!active() || settled) return;
+      settled = true; setStatus(''); reportPreview('ready');
+    };
+    const failed = () => {
+      if (!active() || settled) return;
+      settled = true; setStatus(overrideSource ? 'Preview unavailable. Retry the removal preview.' : 'Model unavailable. Return to result and retry generation.'); reportPreview('error');
+    };
     viewer.addEventListener('load', loaded);
     viewer.addEventListener('error', failed);
     if (typeof customElements !== 'undefined') {
       customElements.whenDefined('model-viewer').then(() => {
-        if (cancelled || !viewerRef.current) return;
-        viewerRef.current.removeAttribute('src');
+        if (!active() || settled) return;
+        if (viewer.loaded) { loaded(); return; }
+        viewer.removeAttribute('src');
         requestAnimationFrame(() => {
-          if (!cancelled && viewerRef.current) viewerRef.current.setAttribute('src', modelSource);
+          if (active() && !settled) viewer.setAttribute('src', modelSource);
         });
       });
     }
-    const timeout = setTimeout(() => setStatus((current) => current ? 'Model is taking longer than expected. Check your connection.' : ''), 30000);
+    const timeout = setTimeout(() => {
+      if (!active() || settled) return;
+      if (overrideSource) failed();
+      else setStatus((current) => current ? 'Model is taking longer than expected. Check your connection.' : '');
+    }, 30000);
     return () => {
       cancelled = true;
       clearTimeout(timeout);
       viewer.removeEventListener('load', loaded);
       viewer.removeEventListener('error', failed);
     };
-  }, [modelSource]);
+  }, [modelSource, overrideSource, onPreviewStatus]);
 
   // Tap (not drag) on the model: report the material under the pointer so the geometry panel can select that part.
   useEffect(() => {
@@ -112,10 +129,39 @@ export default function ViewerScreen() {
   const modelHistory = useSnapStore((s) => s.modelHistory);
   const modelHistoryIndex = useSnapStore((s) => s.modelHistoryIndex);
   const generatedStlUrl = useSnapStore((s) => s.generatedStlUrl);
-  const [previewUrl, setPreviewUrl] = useState<string | undefined>();
-  const setPreviewBlob = useCallback((blob: Blob | null) => {
-    setPreviewUrl((old) => { if (old) URL.revokeObjectURL(old); return blob ? URL.createObjectURL(blob) : undefined; });
+  type Preview = { url: string; scopeKey: string; status?: (state: PreviewViewerStatus) => void };
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const previewRef = useRef<Preview | null>(null);
+  const previewScope = JSON.stringify([projectId, generatedModelUrl, modelHistory[modelHistoryIndex]?.revisionId, authToken]);
+  const setPreviewBlob = useCallback((blob: Blob | null, status?: (state: PreviewViewerStatus) => void) => {
+    const previous = previewRef.current;
+    previewRef.current = null;
+    if (previous) URL.revokeObjectURL(previous.url);
+    if (!blob) { setPreview(null); return; }
+    if (Platform.OS !== 'web' || typeof URL.createObjectURL !== 'function') { setPreview(null); status?.('error'); return; }
+    const state = useSnapStore.getState();
+    const scopeKey = JSON.stringify([state.projectId, state.generatedModelUrl, state.modelHistory[state.modelHistoryIndex]?.revisionId, state.authToken]);
+    const next = { url: URL.createObjectURL(blob), scopeKey, status };
+    previewRef.current = next;
+    setPreview(next);
   }, []);
+  const notifyPreviewStatus = useCallback((source: string, status: PreviewViewerStatus) => {
+    const current = previewRef.current;
+    const state = useSnapStore.getState();
+    const scopeKey = JSON.stringify([state.projectId, state.generatedModelUrl, state.modelHistory[state.modelHistoryIndex]?.revisionId, state.authToken]);
+    if (!current || current.url !== source || current.scopeKey !== scopeKey) return;
+    const listener = current.status;
+    current.status = undefined; // one completion per source; never allow a late duplicate load to change approval.
+    listener?.(status);
+  }, []);
+  useEffect(() => {
+    if (previewRef.current && previewRef.current.scopeKey !== previewScope) setPreviewBlob(null);
+  }, [previewScope, setPreviewBlob]);
+  useEffect(() => () => {
+    if (previewRef.current) URL.revokeObjectURL(previewRef.current.url);
+    previewRef.current = null;
+  }, []);
+  const previewUrl = preview?.scopeKey === previewScope ? preview.url : undefined;
   const [recovering, setRecovering] = useState(false);
   const [recoveryError, setRecoveryError] = useState<string | null>(null);
   const unavailableReason = modelHistory[modelHistoryIndex]?.unavailableReason;
@@ -141,7 +187,7 @@ export default function ViewerScreen() {
       <Text style={styles.title}>3D Preview</Text>
       <Text style={styles.subtitle}>{generatedModelName || `${targetLabel || 'Object'} model`}</Text>
       <View key={modelUrl || 'unavailable'} style={styles.viewerBox} testID="viewer-box">
-        {modelUrl && Platform.OS === 'web' ? <WebGlbViewer key={modelUrl} url={modelUrl} token={authToken} overrideSource={previewUrl} /> : <View style={styles.unavailable}><Text style={styles.unavailableText}>{modelUrl ? 'Interactive 3D viewing is available on web.' : 'No model is loaded in this session.'}</Text></View>}
+        {modelUrl && Platform.OS === 'web' ? <WebGlbViewer key={modelUrl} url={modelUrl} token={authToken} overrideSource={previewUrl} onPreviewStatus={notifyPreviewStatus} /> : <View style={styles.unavailable}><Text style={styles.unavailableText}>{modelUrl ? 'Interactive 3D viewing is available on web.' : 'No model is loaded in this session.'}</Text></View>}
       </View>
       <Text style={styles.label}>{targetLabel || 'Object'} {modelUrl ? '3D model' : 'model not loaded'}</Text>
       <Text style={styles.note}>{modelUrl ? 'Drag to rotate. Pinch or scroll to zoom.' : projectId && authToken ? 'Your generated model is saved with your project. Reload it below — no new AI generation is needed.' : authToken ? 'Open a saved model from My Projects, or return to generation.' : 'Sign in to reopen saved models, or return to generation.'}</Text>

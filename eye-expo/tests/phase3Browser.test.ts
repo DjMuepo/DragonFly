@@ -35,6 +35,7 @@ class MockBackend {
   cursor = 0;
   calls: { method: string; path: string; query: Record<string, string>; body?: any }[] = [];
   failNextAnalysisWith: number | null = null;
+  failNextResultPreview = false;
   paidCalls = 0;
   cursorPuts: number[] = [];
 
@@ -122,8 +123,17 @@ class MockBackend {
         return json(this.analysis(name));
       }
       if (sub === 'quality-report') return json(this.qualityReport(name));
-      if (sub === 'components/preview.glb') return route.fulfill({ status: 200, contentType: 'model/gltf-binary', body: `glTF-preview-${query.mode || 'overlay'}-${query.highlight || ''}-${query.remove || ''}` });
-      if (sub === 'components/plan') return json(this.plan(name, query.recommended === 'true' ? ['c_debris0001', 'c_debris0002'] : (query.remove || '').split(',').filter(Boolean)));
+      if (sub === 'components/preview.glb') {
+        if (query.mode === 'result') {
+          if (this.failNextResultPreview) { this.failNextResultPreview = false; return json({ detail: 'Preview intentionally failed.' }, 500); }
+        }
+        return route.fulfill({ status: 200, contentType: 'model/gltf-binary', body: `glTF-preview-${query.mode || 'overlay'}-${query.highlight || ''}-${query.remove || query.keep || ''}` });
+      }
+      if (sub === 'components/plan') {
+        const keep = (query.keep || '').split(',').filter(Boolean);
+        const remove = keep.length ? this.analysis(name).components.map((c) => c.id).filter((id) => !keep.includes(id)) : query.recommended === 'true' ? ['c_debris0001', 'c_debris0002'] : (query.remove || '').split(',').filter(Boolean);
+        return json({ ...this.plan(name, remove), action: keep.length ? 'keep' : 'remove' });
+      }
     }
     if (p === '/v1/geometry/cleanup' && method === 'POST') {
       if (!body.confirm) return json({ detail: { code: 'confirmation_required', message: 'Confirm the cleanup before it is applied.' } }, 422);
@@ -159,7 +169,32 @@ class MockBackend {
 }
 
 async function installMocks(context: BrowserContext, backend: MockBackend) {
-  await context.route('https://unpkg.com/**', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: 'export {};' }));
+  // Fake model-viewer lifecycle only: the backend regression validates real GLB content, while this suite verifies UI gating.
+  await context.route('https://unpkg.com/**', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: `
+    class MockViewer extends HTMLElement {
+      static get observedAttributes() { return ['src']; }
+      loaded = false;
+      version = 0;
+      attributeChangedCallback(name, oldValue, source) {
+        const version = ++this.version;
+        this.loaded = false;
+        if (!source) return;
+        setTimeout(async () => {
+          if (this.version !== version || !this.isConnected) return;
+          let result = false;
+          try { result = (await (await fetch(source)).text()).startsWith('glTF-preview-result-'); } catch {}
+          if (this.version !== version || !this.isConnected) return;
+          if (result && window.__failNextResultViewer) {
+            window.__failNextResultViewer = false;
+            this.dispatchEvent(new Event('error')); return;
+          }
+          this.loaded = true;
+          this.dispatchEvent(new Event('load'));
+        }, window.__viewerDelayMs || 30);
+      }
+    }
+    if (!customElements.get('model-viewer')) customElements.define('model-viewer', MockViewer);
+  ` }));
   await context.route(`${API_BASE}/**`, (route) => backend.handle(route));
   await context.addInitScript(() => {
     if (!window.sessionStorage.getItem('dragonfly.session-token')) window.sessionStorage.setItem('dragonfly.session-token', 'tok_phase3');
@@ -228,32 +263,64 @@ async function run() {
     await noHorizontalOverflow(page, '/snap/viewer');
     pass('viewer refresh keeps route, session and model');
 
-    // 3. Error recovery: first analysis is 429 busy, Retry succeeds
+    // 3. Error recovery: first analysis is 429 busy, automatic retry succeeds
     backend.failNextAnalysisWith = 429;
     await byId(page, 'geometry-toggle').click();
-    await byId(page, 'geometry-error').waitFor({ timeout: 15000 });
-    assert((await byId(page, 'geometry-error').innerText()).includes('busy'), 'busy error must be explained');
-    await byId(page, 'geometry-retry').click();
+    await byId(page, 'geometry-retry-notice').waitFor({ timeout: 15000 });
+    assert((await byId(page, 'geometry-retry-notice').innerText()).includes('busy'), 'busy retry must be explained');
     await byId(page, 'geometry-summary').waitFor({ timeout: 15000 });
+    assert(backend.calls.filter((c) => c.path.endsWith('/analysis')).length >= 2, 'analysis must retry automatically');
     assert((await byId(page, 'geometry-summary').innerText()).includes('3 connected part(s)'), 'analysis summary after retry');
     assert((await byId(page, 'geometry-dimensions').innerText()).includes('W 2.24 × D 0.7 × H 2.1'), 'labelled W×D×H dimensions shown');
     assert((await byId(page, 'geometry-axis-frame').innerText()).includes('Y-up'), 'axis frame shown');
-    pass('geometry analysis: 429 busy -> Retry -> results with labelled dimensions');
+    pass('geometry analysis: 429 busy -> automatic retry -> results with labelled dimensions');
 
     // 4. Component highlighting in the real viewer (flagged = orange overlay, selection = yellow)
     await page.waitForFunction((prev) => { const s = document.querySelector('model-viewer')?.getAttribute('src'); return s && s.startsWith('blob:') && s !== prev; }, baseSrc, { timeout: 15000 });
     await waitForCall(backend, (c) => c.path.endsWith('components/preview.glb') && c.query.flagged === 'true', 'flagged overlay preview');
     const flaggedSrc = await viewerSrc(page);
-    await byId(page, 'geometry-parts-toggle').click();
+    if (!(await byId(page, 'geometry-part-c_debris0001').isVisible())) await byId(page, 'geometry-parts-toggle').click();
     await byId(page, 'geometry-part-c_debris0001').click();
     await waitForCall(backend, (c) => c.path.endsWith('components/preview.glb') && c.query.highlight === 'c_debris0001', 'highlight preview for selected part');
     await page.waitForFunction((prev) => { const s = document.querySelector('model-viewer')?.getAttribute('src'); return s && s.startsWith('blob:') && s !== prev; }, flaggedSrc, { timeout: 15000 });
     assert((await byId(page, 'geometry-part-c_debris0001').innerText()).includes('☑'), 'part row reflects selection');
     pass('selected component is highlighted in the 3D viewer (overlay GLB swapped in)');
 
-    // 5. Removal preview -> dimension warning -> confirm -> undo
+    // 5a. An HTTP failure must block confirmation. Retrying must also wait for the viewer load event.
+    backend.failNextResultPreview = true;
+    await byId(page, 'geometry-remove-selected').click();
+    await byId(page, 'geometry-result-preview-error').waitFor({ timeout: 15000 });
+    assert(await byId(page, 'geometry-confirm').isDisabled(), 'failed HTTP preview cannot be confirmed');
+    await page.evaluate(() => { (window as any).__failNextResultViewer = true; });
+    await byId(page, 'geometry-retry-preview').click();
+    await byId(page, 'geometry-result-preview-error').waitFor({ timeout: 15000 });
+    assert(await byId(page, 'geometry-confirm').isDisabled(), 'failed viewer preview cannot be confirmed');
+    await page.evaluate(() => { (window as any).__viewerDelayMs = 1500; });
+    await byId(page, 'geometry-retry-preview').click();
+    await byId(page, 'geometry-preview-status').waitFor({ timeout: 15000 });
+    assert(await byId(page, 'geometry-confirm').isDisabled(), 'confirmation disabled during result rendering');
+    await page.waitForFunction(() => document.querySelector('[data-testid="geometry-preview-status"]')?.textContent?.includes('viewer shows the result'), undefined, { timeout: 15000 });
+    await byId(page, 'geometry-part-c_debris0002').click();
+    await byId(page, 'geometry-confirm').waitFor({ state: 'hidden', timeout: 5000 });
+    assert(!backend.calls.some((c) => c.path === '/v1/geometry/cleanup'), 'failed and invalidated previews cause no edits');
+    await byId(page, 'geometry-part-c_debris0002').click();
+    await page.evaluate(() => { (window as any).__viewerDelayMs = 30; });
+    await page.evaluate(() => { (window as any).__viewerDelayMs = 1200; });
     await byId(page, 'geometry-remove-selected').click();
     await byId(page, 'geometry-pending').waitFor({ timeout: 15000 });
+    assert(await byId(page, 'geometry-confirm').isDisabled(), 'in-flight result cannot be approved');
+    await byId(page, 'geometry-clear-selection').click();
+    await byId(page, 'geometry-confirm').waitFor({ state: 'hidden', timeout: 5000 });
+    await page.waitForTimeout(1500);
+    assert(!(await byId(page, 'geometry-confirm').isVisible()), 'late preview cannot re-enable confirmation after cancellation');
+    await page.evaluate(() => { (window as any).__viewerDelayMs = 30; });
+    await byId(page, 'geometry-part-c_debris0001').click();
+    pass('failed HTTP/viewer previews and changed or cancelled selections cannot be confirmed');
+
+    // 5b. Removal preview -> dimension warning -> confirm -> undo
+    await byId(page, 'geometry-remove-selected').click();
+    await byId(page, 'geometry-pending').waitFor({ timeout: 15000 });
+    await page.waitForFunction(() => document.querySelector('[data-testid="geometry-preview-status"]')?.textContent?.includes('viewer shows the result'), undefined, { timeout: 15000 });
     await waitForCall(backend, (c) => c.path.endsWith('components/plan') && c.query.remove === 'c_debris0001', 'cleanup plan');
     await waitForCall(backend, (c) => c.path.endsWith('components/preview.glb') && c.query.mode === 'result' && c.query.remove === 'c_debris0001', 'result preview');
     const pendingText = await byId(page, 'geometry-pending').innerText();
@@ -261,6 +328,9 @@ async function run() {
     assert((await byId(page, 'geometry-dimension-warning').innerText()).includes('changes the measured overall size'), 'dimension change warning before confirm');
     await byId(page, 'geometry-pending-view').click();
     await page.waitForFunction(() => document.body.innerText.includes('Show result preview'), undefined, { timeout: 5000 });
+    assert(await byId(page, 'geometry-confirm').isDisabled(), 'showing the original blocks approval');
+    await byId(page, 'geometry-pending-view').click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="geometry-preview-status"]')?.textContent?.includes('viewer shows the result'), undefined, { timeout: 15000 });
     await byId(page, 'geometry-confirm').click();
     const cleanup = await waitForCall(backend, (c) => c.path === '/v1/geometry/cleanup', 'cleanup POST');
     assert(cleanup.body.confirm === true && cleanup.body.base_revision_id === 'r0' && cleanup.body.component_ids[0] === 'c_debris0001' && cleanup.body.action === 'remove', `cleanup payload ${JSON.stringify(cleanup.body)}`);
@@ -275,7 +345,12 @@ async function run() {
     await waitForCall(backend, (c) => c.path === '/v1/projects/p1/cursor' && c.body?.index === 0, 'cursor PUT 0 after undo');
     await page.waitForFunction(() => document.querySelector('[data-testid="geometry-summary"]')?.textContent?.includes('3 connected part'), undefined, { timeout: 15000 });
     pass('removal preview, dimension-change warning, confirm, and undo back to the original');
+    await byId(page, 'geometry-part-c_debris0001').click();
+    await byId(page, 'geometry-remove-selected').click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="geometry-preview-status"]')?.textContent?.includes('viewer shows the result'), undefined, { timeout: 15000 });
     await byId(page, 'editor-redo').click();
+    await byId(page, 'geometry-confirm').waitFor({ state: 'hidden', timeout: 10000 });
+    assert(backend.calls.filter((c) => c.path === '/v1/geometry/cleanup').length === 1, 'revision change invalidates approval without another edit');
     await page.waitForFunction(() => { const raw = window.localStorage.getItem('dragonfly-alpha-result'); return raw && JSON.parse(raw).state.modelHistoryIndex === 1; }, undefined, { timeout: 10000 });
     pass('redo restores the cleaned revision');
 

@@ -1,14 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { cleanupGeometry, fetchAnalysis, fetchCleanupPlan, fetchQualityReport, fetchSelectionPreview, orientGeometry, type CleanupPlan, type GeometryAnalysis, type QualityReport } from '../lib/intelligenceApi';
+import { sameScope, snapshotCleanup, previewSelection, cleanupPayload, canConfirmPreview, type CleanupSnapshot, type GeometryScope, type PreviewStatus, type PreviewViewerStatus } from '../lib/cleanupSafety';
 import { GEOMETRY_PRIORITY, geometryQueue, isAbortError, type RetryInfo } from '../lib/geometryQueue';
 import { VIEWER_PICK_EVENT, componentIdFromPick, type ViewerPickDetail } from '../lib/componentPick';
 import { revisionFromResult } from '../lib/revisionFromResult';
 import { useSnapStore } from '../lib/useSnapStore';
 
-type Props = { onPreview: (blob: Blob | null) => void };
+type Props = { onPreview: (blob: Blob | null, status?: (state: PreviewViewerStatus) => void) => void };
 type PendingKind = 'remove' | 'keep' | 'recommended' | 'orient' | 'standardize';
-type Pending = { kind: PendingKind; text: string; large?: boolean; plan?: CleanupPlan; view: 'result' | 'original' };
+type Pending = { id: number; scope: GeometryScope; scopeKey: string; kind: PendingKind; text: string; large?: boolean; plan?: CleanupPlan; snapshot?: CleanupSnapshot; sourceUp?: string; view: 'result' | 'original'; status: PreviewStatus };
+function liveScope(): GeometryScope | null {
+  const state = useSnapStore.getState();
+  const revisionId = state.modelHistory[state.modelHistoryIndex]?.revisionId;
+  return state.projectId && state.generatedModelUrl && revisionId ? { projectId: state.projectId, modelUrl: state.generatedModelUrl, revisionId } : null;
+}
 type ReportStatus = 'idle' | 'loading' | 'ready' | 'error';
 
 const CATEGORY_LABEL: Record<string, string> = {
@@ -39,7 +45,7 @@ export function GeometryPanel({ onPreview }: Props) {
   const undoModelEdit = useSnapStore((s) => s.undoModelEdit);
   const [open, setOpen] = useState(false);
   const [partsOpen, setPartsOpen] = useState<boolean | null>(null);
-  const [analysis, setAnalysis] = useState<GeometryAnalysis | null>(null);
+  const [analysisRecord, setAnalysis] = useState<{ scopeKey: string; value: GeometryAnalysis } | null>(null);
   const [report, setReport] = useState<QualityReport | null>(null);
   const [reportStatus, setReportStatus] = useState<ReportStatus>('idle');
   const [reportError, setReportError] = useState<string | null>(null);
@@ -53,24 +59,55 @@ export function GeometryPanel({ onPreview }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [applied, setApplied] = useState(false);
-  const [pending, setPending] = useState<Pending | null>(null);
+  const [pendingState, setPendingState] = useState<Pending | null>(null);
+  const pendingRef = useRef<Pending | null>(null);
+  const pendingSeq = useRef(0);
+  const setPending = useCallback((next: Pending | null) => { pendingRef.current = next; setPendingState(next); }, []);
   const [lastPick, setLastPick] = useState<string | null>(null);
   const abort = useRef<AbortController | null>(null);
   const loadSeq = useRef(0);
   const pendingAbort = useRef<AbortController | null>(null);
   const submitting = useRef(false);
   const revisionId = modelHistory[modelHistoryIndex]?.revisionId;
+  const scopeKey = JSON.stringify([projectId, modelUrl, revisionId, authToken]);
+  const analysis = analysisRecord?.scopeKey === scopeKey ? analysisRecord.value : null;
+  const pending = pendingState?.scopeKey === scopeKey ? pendingState : null;
+  const scopeCurrent = useCallback((scope: GeometryScope) => sameScope(scope, liveScope()) && useSnapStore.getState().authToken === authToken, [authToken]);
+
+  // Invalidate even an in-flight plan/preview, not just the visible card.
+  const invalidatePending = useCallback(() => {
+    ++pendingSeq.current;
+    pendingAbort.current?.abort();
+    pendingAbort.current = null;
+    setPending(null);
+    setRetryNotice(null);
+    setHighlightError(null);
+    if (!submitting.current) setBusy(false);
+    onPreview(null);
+  }, [onPreview, setPending]);
+
+  // Store subscriptions invalidate a pending plan immediately even if a model changes away and back before React renders.
+  useEffect(() => useSnapStore.subscribe((next, previous) => {
+    if (next.projectId !== previous.projectId || next.generatedModelUrl !== previous.generatedModelUrl ||
+        next.authToken !== previous.authToken || next.modelHistory[next.modelHistoryIndex]?.revisionId !== previous.modelHistory[previous.modelHistoryIndex]?.revisionId) {
+      ++loadSeq.current;
+      abort.current?.abort();
+      invalidatePending();
+      setAnalysis(null);
+    }
+  }), [invalidatePending]);
 
   // Analysis first (renders as soon as it arrives); the quality report follows on its own and may fail independently.
   const load = useCallback(() => {
     if (!modelUrl || !projectId || !authToken) return;
     abort.current?.abort();
-    pendingAbort.current?.abort();
+    invalidatePending();
+    setAnalysis(null);
     const controller = new AbortController();
     abort.current = controller;
     const seq = ++loadSeq.current;
-    const current = () => loadSeq.current === seq;
-    setLoading(true); setError(null); setRetryNotice(null); setHighlightError(null); setSelected([]); setPending(null); setPartsOpen(null); setLastPick(null);
+    const current = () => { const state = useSnapStore.getState(); return loadSeq.current === seq && !controller.signal.aborted && state.authToken === authToken && state.projectId === projectId && state.generatedModelUrl === modelUrl && state.modelHistory[state.modelHistoryIndex]?.revisionId === revisionId; };
+    setLoading(true); setError(null); setRetryNotice(null); setHighlightError(null); setSelected([]); setPartsOpen(null); setLastPick(null);
     setReport(null); setReportStatus('loading'); setReportError(null);
     onPreview(null);
     const onRetry = (info: RetryInfo) => { if (current() && !controller.signal.aborted) setRetryNotice(retryNoticeText(info)); };
@@ -78,7 +115,8 @@ export function GeometryPanel({ onPreview }: Props) {
       try {
         const a = await geometryQueue.enqueue({ key: `analysis:${modelUrl}`, lane: 'analysis', priority: GEOMETRY_PRIORITY.analysis, signal: controller.signal, run: (signal) => fetchAnalysis(modelUrl, signal), onRetry });
         if (!current()) return;
-        setAnalysis(a); setRetryNotice(null); setLoading(false);
+        if (revisionId && a.revision_id !== revisionId) throw new Error('The model revision has changed. Reopen the saved project.');
+        setAnalysis({ scopeKey, value: a }); setRetryNotice(null); setLoading(false);
       } catch (e) {
         if (!current()) return;
         setLoading(false); setRetryNotice(null);
@@ -96,7 +134,7 @@ export function GeometryPanel({ onPreview }: Props) {
         setReportStatus('error'); setReportError(errorText(e, 'The quality report could not be loaded.'));
       }
     })();
-  }, [modelUrl, projectId, authToken, onPreview]);
+  }, [modelUrl, projectId, revisionId, authToken, scopeKey, invalidatePending, onPreview]);
 
   const retryReport = useCallback(() => {
     if (!modelUrl) return;
@@ -105,11 +143,12 @@ export function GeometryPanel({ onPreview }: Props) {
     const seq = loadSeq.current;
     setReportStatus('loading'); setReportError(null);
     geometryQueue.enqueue({ key: `report:${modelUrl}`, lane: 'report', priority: GEOMETRY_PRIORITY.report, signal: controller.signal, run: (signal) => fetchQualityReport(modelUrl, signal) })
-      .then((r) => { if (loadSeq.current === seq) { setReport(r); setReportStatus('ready'); } })
+      .then((r) => { if (loadSeq.current === seq && !controller.signal.aborted) { setReport(r); setReportStatus('ready'); } })
       .catch((e) => { if (loadSeq.current !== seq || isAbortError(e)) return; setReportStatus('error'); setReportError(errorText(e, 'The quality report could not be loaded.')); });
   }, [modelUrl]);
 
   const cancelLoad = () => {
+    ++loadSeq.current;
     abort.current?.abort();
     setLoading(false); setRetryNotice(null);
     setReportStatus((s) => (s === 'loading' ? 'idle' : s));
@@ -117,33 +156,44 @@ export function GeometryPanel({ onPreview }: Props) {
 
   useEffect(() => {
     if (open) load();
-    return () => { abort.current?.abort(); pendingAbort.current?.abort(); };
-  }, [open, load]);
+    return () => { ++loadSeq.current; ++pendingSeq.current; abort.current?.abort(); pendingAbort.current?.abort(); pendingRef.current = null; onPreview(null); };
+  }, [open, load, onPreview]);
 
   // Overlay in the real 3D viewer: selected = yellow, flagged debris = orange. Also requested whenever the parts list
   // is open so each part has its own named node and taps in the viewer can be mapped back to a part.
   const partsVisible = partsOpen ?? ((analysis?.summary.component_count ?? 0) > 1);
   useEffect(() => {
-    if (!open || !analysis || !modelUrl || pending) return;
+    if (!open || !analysis || !modelUrl || pending || busy) return;
     const flagged = showFlagged && analysis.recommended_remove_ids.length > 0;
     const pickable = partsVisible && analysis.summary.component_count > 1;
     if (!selected.length && !flagged && !pickable) { onPreview(null); return; }
     const controller = new AbortController();
+    const current = () => {
+      const state = useSnapStore.getState();
+      return !controller.signal.aborted && state.generatedModelUrl === modelUrl && state.projectId === projectId && state.authToken === authToken && state.modelHistory[state.modelHistoryIndex]?.revisionId === revisionId && !pendingRef.current;
+    };
     const key = `overlay:${modelUrl}:${[...selected].sort().join(',')}:${flagged}`;
     const timer = setTimeout(() => {
       setHighlighting(true); setHighlightError(null);
       geometryQueue.enqueue({ key, lane: 'overlay', supersede: true, priority: GEOMETRY_PRIORITY.overlay, signal: controller.signal, run: (signal) => fetchSelectionPreview(modelUrl, { highlight: selected, flagged }, signal) })
-        .then((blob) => { if (!controller.signal.aborted) onPreview(blob); })
+        .then((blob) => { if (current()) onPreview(blob); })
         .catch((e) => { if (!controller.signal.aborted && !isAbortError(e)) setHighlightError(errorText(e, 'Highlight preview failed.')); })
         .finally(() => { if (!controller.signal.aborted) setHighlighting(false); });
     }, 250);
     return () => { clearTimeout(timer); controller.abort(); setHighlighting(false); };
-  }, [open, analysis, modelUrl, selected, showFlagged, pending, partsVisible, onPreview]);
+  }, [open, analysis, modelUrl, projectId, authToken, revisionId, selected, showFlagged, pending, busy, partsVisible, onPreview]);
 
   const toggle = useCallback((id: string) => {
+    if (submitting.current) return;
+    invalidatePending();
     setSelected((cur) => cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]);
-    setPending(null); setMessage(null); setApplied(false); setHighlightError(null);
-  }, []);
+    setMessage(null); setApplied(false);
+  }, [invalidatePending]);
+  const clearSelection = () => {
+    if (submitting.current) return;
+    invalidatePending();
+    setSelected([]); setLastPick(null);
+  };
 
   // Direct selection by tapping a part in the viewer (web). Only parts of the current analysis are accepted.
   useEffect(() => {
@@ -152,7 +202,7 @@ export function GeometryPanel({ onPreview }: Props) {
     const handler = (event: Event) => {
       const detail = (event as CustomEvent<ViewerPickDetail>).detail;
       const id = componentIdFromPick(detail?.name, ids);
-      if (!id) return;
+      if (!id || submitting.current || pendingRef.current) return;
       setLastPick(id); setPartsOpen(true); toggle(id);
     };
     window.addEventListener(VIEWER_PICK_EVENT, handler);
@@ -165,66 +215,113 @@ export function GeometryPanel({ onPreview }: Props) {
   }
 
   const showPendingView = async (next: Pending, view: 'result' | 'original') => {
-    if (!modelUrl) return;
-    setPending({ ...next, view });
+    if (pendingRef.current?.id !== next.id || !scopeCurrent(next.scope) || submitting.current) return;
     pendingAbort.current?.abort();
-    if (view === 'original' || !next.plan) { onPreview(null); return; }
+    setHighlightError(null);
+    onPreview(null);
+    if (view === 'original' || !next.snapshot) {
+      setPending({ ...next, view: 'original', status: 'original' });
+      return;
+    }
     const controller = new AbortController();
     pendingAbort.current = controller;
-    const removeIds = next.plan.removed_component_ids;
+    const current = () => !controller.signal.aborted && pendingRef.current?.id === next.id && scopeCurrent(next.scope);
+    const setStatus = (status: PreviewStatus) => { if (current()) setPending({ ...next, view: 'result', status }); };
+    setStatus('loading');
+    const snapshot = next.snapshot;
     try {
-      const blob = await geometryQueue.enqueue({ key: `result:${modelUrl}:${removeIds.join(',')}`, lane: 'result', supersede: true, priority: GEOMETRY_PRIORITY.result, signal: controller.signal, run: (signal) => fetchSelectionPreview(modelUrl, { mode: 'result', remove: removeIds }, signal) });
-      if (!controller.signal.aborted) onPreview(blob);
+      const blob = await geometryQueue.enqueue({ key: `result:${snapshot.scope.modelUrl}:${snapshot.action}:${snapshot.componentIds.join(',')}`, lane: 'result', supersede: true, priority: GEOMETRY_PRIORITY.result, signal: controller.signal, run: (signal) => fetchSelectionPreview(snapshot.scope.modelUrl, previewSelection(snapshot), signal) });
+      if (!current()) return;
+      setStatus('rendering');
+      // Only a load event from this exact viewer source enables Confirm.
+      onPreview(blob, (status) => {
+        if (!current()) return;
+        setStatus(status);
+        if (status === 'error') {
+          setHighlightError('Could not display the removal preview. Retry it before confirming.');
+          onPreview(null);
+        }
+      });
     } catch (e) {
-      if (!controller.signal.aborted && !isAbortError(e)) setHighlightError(errorText(e, 'Removal preview failed.'));
+      if (current() && !isAbortError(e)) {
+        setStatus('error');
+        setHighlightError(errorText(e, 'Removal preview failed.'));
+        onPreview(null);
+      }
     }
   };
 
   const ask = async (kind: PendingKind) => {
-    if (!analysis || !modelUrl || busy) return;
-    setError(null); setMessage(null); setApplied(false); setHighlightError(null);
-    if (kind === 'orient') return setPending({ kind, view: 'original', text: `Rotate so ${analysis.orientation.suggested_up} points up, centre and place on the ground? Size is not changed.` });
-    if (kind === 'standardize') return setPending({ kind, view: 'original', text: 'Rotate the legacy Z-up axes so Z becomes up (Y), centre and place on the ground? Size and calibration are not changed; height, width and depth commands will then match the viewer.' });
+    if (!analysis || !modelUrl || !projectId || busy || submitting.current) return;
+    if (!revisionId || revisionId !== analysis.revision_id) {
+      setError('Reopen the saved project before editing this model.');
+      return;
+    }
+    const scope: GeometryScope = { modelUrl, projectId, revisionId };
+    if (!scopeCurrent(scope)) return;
+    invalidatePending();
+    const id = pendingSeq.current;
+    setError(null); setMessage(null); setApplied(false);
+    const initial = { id, scope, scopeKey, kind, view: 'original' as const, status: 'original' as const };
+    if (kind === 'orient') return setPending({ ...initial, sourceUp: analysis.orientation.suggested_up, text: `Rotate so ${analysis.orientation.suggested_up} points up, centre and place on the ground? Size is not changed.` });
+    if (kind === 'standardize') return setPending({ ...initial, sourceUp: '+z', text: 'Rotate the legacy Z-up axes so Z becomes up (Y), centre and place on the ground? Size and calibration are not changed; height, width and depth commands will then match the viewer.' });
     setBusy(true);
-    const selection = kind === 'recommended' ? { recommended: true } : kind === 'keep' ? { keep: selected } : { remove: selected };
+    const selectedAtRequest = [...selected];
+    const selection = kind === 'recommended' ? { recommended: true } : kind === 'keep' ? { keep: selectedAtRequest } : { remove: selectedAtRequest };
     const controller = new AbortController();
-    pendingAbort.current?.abort();
     pendingAbort.current = controller;
+    const current = () => !controller.signal.aborted && pendingSeq.current === id && scopeCurrent(scope);
     try {
-      const plan = await geometryQueue.enqueue({ key: `plan:${modelUrl}:${JSON.stringify(selection)}`, lane: 'plan', priority: GEOMETRY_PRIORITY.plan, signal: controller.signal, run: (signal) => fetchCleanupPlan(modelUrl, selection, signal), onRetry: (info) => setRetryNotice(retryNoticeText(info)) });
+      const plan = await geometryQueue.enqueue({ key: `plan:${modelUrl}:${JSON.stringify(selection)}`, lane: 'plan', priority: GEOMETRY_PRIORITY.plan, signal: controller.signal, run: (signal) => fetchCleanupPlan(modelUrl, selection, signal), onRetry: (info) => { if (current()) setRetryNotice(retryNoticeText(info)); } });
+      if (!current()) return;
       setRetryNotice(null);
-      const count = plan.removed_component_ids.length;
-      const text = kind === 'recommended' ? `Remove ${count} probable debris piece(s)?` : kind === 'keep' ? `Keep only ${selected.length} selected part(s) and remove ${count} other(s)?` : `Remove ${count} selected part(s)?`;
-      await showPendingView({ kind, text, large: plan.requires_large_removal_confirmation, plan, view: 'result' }, 'result');
+      const snapshot = snapshotCleanup(scope, kind, selectedAtRequest, plan);
+      const count = snapshot.removedIds.length;
+      const text = kind === 'recommended' ? `Remove ${count} probable debris piece(s)?` : kind === 'keep' ? `Keep only ${selectedAtRequest.length} selected part(s) and remove ${count} other(s)?` : `Remove ${count} selected part(s)?`;
+      const next: Pending = { ...initial, kind, text, large: snapshot.allowLargeRemoval, plan, snapshot };
+      setPending(next);
+      void showPendingView(next, 'result');
     } catch (e) {
-      setRetryNotice(null);
-      if (!isAbortError(e)) setError(errorText(e, 'The cleanup could not be planned.'));
-    } finally { setBusy(false); }
+      if (current() && !isAbortError(e)) {
+        setRetryNotice(null);
+        setError(errorText(e, 'The cleanup could not be planned.'));
+      }
+    } finally { if (pendingSeq.current === id && scopeCurrent(scope)) setBusy(false); }
   };
 
   const confirm = async () => {
-    if (!pending || !modelUrl || !projectId || submitting.current) return;
+    const approved = pendingRef.current;
+    if (!approved || busy || submitting.current || !scopeCurrent(approved.scope)) return;
+    if (approved.snapshot && !canConfirmPreview(approved.snapshot, liveScope(), approved.view, approved.status)) return;
+    if (!approved.snapshot && !approved.sourceUp) return;
     submitting.current = true; setBusy(true); setError(null);
-    pendingAbort.current?.abort();
     try {
-      const base = { label: label || 'Object', modelUrl, projectId, baseRevisionId: revisionId };
-      const result = pending.kind === 'orient' && analysis
-        ? await orientGeometry({ ...base, sourceUp: analysis.orientation.suggested_up })
-        : pending.kind === 'standardize'
-          ? await orientGeometry({ ...base, sourceUp: '+z' })
-          : await cleanupGeometry({ ...base, recommended: pending.kind === 'recommended', componentIds: pending.kind === 'recommended' ? [] : selected, action: pending.kind === 'keep' ? 'keep' : 'remove', allowLargeRemoval: !!pending.large });
+      // Serialize with reads but do not automatically retry mutations.
+      const result = await geometryQueue.enqueue({
+        key: `apply:${approved.scope.modelUrl}:${approved.scope.revisionId}:${approved.id}`, priority: GEOMETRY_PRIORITY.analysis + 1, retry: { maxAttempts: 1 },
+        run: async () => {
+          if (pendingRef.current !== approved || !scopeCurrent(approved.scope)) throw new Error('This preview is stale. Select parts and preview again.');
+          const base = { label: label || 'Object', modelUrl: approved.scope.modelUrl, projectId: approved.scope.projectId, baseRevisionId: approved.scope.revisionId };
+          return approved.snapshot ? cleanupGeometry({ label: base.label, ...cleanupPayload(approved.snapshot) }) : orientGeometry({ ...base, sourceUp: approved.sourceUp! });
+        }
+      });
+      if (!scopeCurrent(approved.scope) || pendingRef.current !== approved) return;
+      invalidatePending();
       applyModelRevision(revisionFromResult(result));
-      onPreview(null);
       setSelected([]);
       setApplied(true);
       const change = (result.validation as any)?.dimension_change;
       setMessage(`${result.edit_summary || 'Applied.'}${change?.changed ? '' : ' Overall measured size is unchanged.'} The previous revision is kept.`);
     } catch (e) {
-      setError(errorText(e, 'The change could not be applied.'));
-    } finally { submitting.current = false; setBusy(false); setPending(null); }
+      if (scopeCurrent(approved.scope) && pendingRef.current === approved) {
+        invalidatePending();
+        setError(errorText(e, 'The change could not be applied. Re-analyse before trying again.'));
+      }
+    } finally { submitting.current = false; setBusy(false); }
   };
 
-  const cancelPending = () => { pendingAbort.current?.abort(); setPending(null); onPreview(null); };
+  const cancelPending = () => { if (!submitting.current) invalidatePending(); };
+  const canConfirm = !!pending && !busy && (pending.snapshot ? canConfirmPreview(pending.snapshot, liveScope(), pending.view, pending.status) : !!pending.sourceUp && scopeCurrent(pending.scope));
   const integrity = analysis?.summary.integrity;
   const frame = analysis?.axis_frame;
   const legacy = frame?.convention === 'legacy_z_up';
@@ -233,17 +330,17 @@ export function GeometryPanel({ onPreview }: Props) {
   const partCount = analysis?.summary.component_count ?? 0;
   return (
     <View style={styles.panel} testID="geometry-panel">
-      <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} onPress={() => setOpen(!open)} style={styles.header} testID="geometry-toggle">
+      <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} disabled={submitting.current} onPress={() => { if (open) invalidatePending(); setOpen(!open); }} style={styles.header} testID="geometry-toggle">
         <Text style={styles.title}>Geometry check &amp; cleanup</Text><Text style={styles.toggle}>{open ? 'Hide' : 'Analyse'}</Text>
       </Pressable>
       {open ? (
         <View>
           {loading ? <View style={styles.row} testID="geometry-loading"><ActivityIndicator color="#18c6d1" /><Text style={styles.text}>Analysing geometry…</Text><Pressable onPress={cancelLoad} accessibilityRole="button" testID="geometry-cancel-analysis"><Text style={styles.link}>Cancel</Text></Pressable></View> : null}
           {retryNotice ? <Text style={styles.small} testID="geometry-retry-notice">{retryNotice}</Text> : null}
-          {error ? <View><Text style={styles.error} accessibilityRole="alert" testID="geometry-error">{error}</Text><Pressable style={styles.btn} onPress={load} testID="geometry-retry"><Text style={styles.btnText}>Retry</Text></Pressable></View> : null}
+          {error ? <View><Text style={styles.error} accessibilityRole="alert" testID="geometry-error">{error}</Text><Pressable style={styles.btn} disabled={submitting.current} onPress={load} testID="geometry-retry"><Text style={styles.btnText}>Retry</Text></Pressable></View> : null}
           {!loading && !error && !analysis ? <Pressable style={styles.btn} onPress={load} accessibilityRole="button" testID="geometry-start"><Text style={styles.btnText}>Analyse this model</Text></Pressable> : null}
           {message ? <Text style={styles.ok} testID="geometry-message">{message}</Text> : null}
-          {applied ? <View style={styles.actions}><Pressable style={styles.btn} onPress={() => { undoModelEdit(); setApplied(false); setMessage('Restored the previous revision.'); }} accessibilityRole="button" testID="geometry-undo"><Text style={styles.btnText}>Undo this change</Text></Pressable><Pressable style={styles.btn} onPress={load} accessibilityRole="button" testID="geometry-reanalyse"><Text style={styles.btnText}>Re-analyse</Text></Pressable></View> : null}
+          {applied ? <View style={styles.actions}><Pressable style={styles.btn} disabled={submitting.current} onPress={() => { undoModelEdit(); setApplied(false); setMessage('Restored the previous revision.'); }} accessibilityRole="button" testID="geometry-undo"><Text style={styles.btnText}>Undo this change</Text></Pressable><Pressable style={styles.btn} disabled={submitting.current} onPress={load} accessibilityRole="button" testID="geometry-reanalyse"><Text style={styles.btnText}>Re-analyse</Text></Pressable></View> : null}
           {analysis ? (
             <View>
               <Text style={styles.text} testID="geometry-summary">{partCount} connected part(s) · {analysis.summary.faces.toLocaleString()} faces · {integrity?.watertight ? 'watertight' : 'not watertight'}</Text>
@@ -285,7 +382,7 @@ export function GeometryPanel({ onPreview }: Props) {
                     {analysis.components.map((c) => {
                       const on = selected.includes(c.id);
                       return (
-                        <Pressable key={c.id} style={[styles.part, on && styles.partOn]} onPress={() => toggle(c.id)} accessibilityRole="checkbox" accessibilityState={{ checked: on }} accessibilityLabel={`${CATEGORY_LABEL[c.category] || c.category} ${c.id}`} testID={`geometry-part-${c.id}`}>
+                        <Pressable key={c.id} style={[styles.part, on && styles.partOn]} disabled={submitting.current} onPress={() => toggle(c.id)} accessibilityRole="checkbox" accessibilityState={{ checked: on }} accessibilityLabel={`${CATEGORY_LABEL[c.category] || c.category} ${c.id}`} testID={`geometry-part-${c.id}`}>
                           <Text style={styles.partTitle}>{on ? '☑' : '☐'} {CATEGORY_LABEL[c.category] || c.category} · {c.id}</Text>
                           <Text style={styles.text}>{c.faces.toLocaleString()} faces{c.area_share != null ? ` · ${(c.area_share * 100).toFixed(1)}% of surface` : ''}{c.separation != null ? ` · gap ${c.separation.toFixed(3)}` : ''}</Text>
                           {c.reasons.map((r, i) => <Text key={i} style={styles.small}>{r}</Text>)}
@@ -296,7 +393,7 @@ export function GeometryPanel({ onPreview }: Props) {
                     <View style={styles.actions}>
                       <Pressable style={[styles.btnWarn, !selected.length && styles.disabled]} disabled={!selected.length || busy} onPress={() => void ask('remove')} accessibilityRole="button" testID="geometry-remove-selected"><Text style={styles.btnText}>Preview removal</Text></Pressable>
                       <Pressable style={[styles.btn, !selected.length && styles.disabled]} disabled={!selected.length || busy} onPress={() => void ask('keep')} accessibilityRole="button" testID="geometry-keep-selected"><Text style={styles.btnText}>Keep only selected</Text></Pressable>
-                      <Pressable style={[styles.btn, !selected.length && styles.disabled]} disabled={!selected.length} onPress={() => { setSelected([]); setLastPick(null); }} accessibilityRole="button" testID="geometry-clear-selection"><Text style={styles.btnText}>Clear selection</Text></Pressable>
+                      <Pressable style={[styles.btn, !selected.length && styles.disabled]} disabled={!selected.length || submitting.current} onPress={clearSelection} accessibilityRole="button" testID="geometry-clear-selection"><Text style={styles.btnText}>Clear selection</Text></Pressable>
                     </View>
                   </View>
                 ) : null}
@@ -324,13 +421,14 @@ export function GeometryPanel({ onPreview }: Props) {
                       <Text style={styles.small}>Size after: {formatDimensions(pending.plan.dimension_change.after, pending.plan.dimension_change.unit)}</Text>
                       {pending.plan.dimension_change.warning ? <Text style={styles.warn} testID="geometry-dimension-warning">⚠ {pending.plan.dimension_change.warning}</Text> : <Text style={styles.small}>Overall measured size does not change.</Text>}
                       {pending.large ? <Text style={styles.warn}>⚠ This removes the main body or more than half of the model.</Text> : null}
-                      <Text style={styles.small}>The viewer shows {pending.view === 'result' ? 'the result after cleanup' : 'the current model'}. The original revision stays in your history and can be restored with Undo or Reset.</Text>
-                      <Pressable onPress={() => void showPendingView(pending, pending.view === 'result' ? 'original' : 'result')} accessibilityRole="button" testID="geometry-pending-view"><Text style={styles.link}>{pending.view === 'result' ? 'Show current model' : 'Show result preview'}</Text></Pressable>
+                      <Text style={styles.small} testID="geometry-preview-status">{pending.status === 'ready' ? 'The viewer shows the result after cleanup.' : pending.status === 'original' ? 'The viewer shows the current model. Show the result preview before confirming.' : pending.status === 'error' ? 'The result preview is unavailable. Retry before confirming.' : 'Loading the result preview… Confirm will be available once it is displayed.'} The original revision stays in your history and can be restored with Undo or Reset.</Text>
+                      {pending.status === 'error' ? <View><Text style={styles.warn} testID="geometry-result-preview-error">{highlightError || 'Removal preview failed.'}</Text><Pressable disabled={submitting.current} onPress={() => void showPendingView(pending, 'result')} accessibilityRole="button" testID="geometry-retry-preview"><Text style={styles.link}>Retry result preview</Text></Pressable></View> : null}
+                      <Pressable disabled={submitting.current} onPress={() => void showPendingView(pending, pending.view === 'result' ? 'original' : 'result')} accessibilityRole="button" testID="geometry-pending-view"><Text style={styles.link}>{pending.view === 'result' ? 'Show current model' : 'Show result preview'}</Text></Pressable>
                     </View>
                   ) : null}
                   <View style={styles.actions}>
-                    <Pressable style={styles.btnWarn} disabled={busy} onPress={() => void confirm()} accessibilityRole="button" testID="geometry-confirm"><Text style={styles.btnText}>{busy ? 'Applying…' : 'Confirm'}</Text></Pressable>
-                    <Pressable style={styles.btn} disabled={busy} onPress={cancelPending} accessibilityRole="button" testID="geometry-cancel"><Text style={styles.btnText}>Cancel</Text></Pressable>
+                    <Pressable style={[styles.btnWarn, !canConfirm && styles.disabled]} disabled={!canConfirm} accessibilityState={{ disabled: !canConfirm }} onPress={() => void confirm()} accessibilityRole="button" testID="geometry-confirm"><Text style={styles.btnText}>{submitting.current ? 'Applying…' : 'Confirm'}</Text></Pressable>
+                    <Pressable style={styles.btn} disabled={submitting.current} onPress={cancelPending} accessibilityRole="button" testID="geometry-cancel"><Text style={styles.btnText}>Cancel</Text></Pressable>
                   </View>
                 </View>
               ) : null}
