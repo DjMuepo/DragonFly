@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "tolerances": {"absolute_mm": 2, "relative_percent": 5},
+  "cases": [
+    {
+      "id": "bottle",
+      "reference": {
+        "dimensions_mm": {},
+        "expected_parts": 1,
+        "notes": "Bottle body only, with unwanted detached reconstruction artifact excluded. Enter independent ruler/caliper measurements of the same physical object, not the app's measurements. Height was the prior calibration anchor."
+      },
+      "variants": [
+        {
+          "id": "original",
+          "provider": "not_recorded_for_saved_model",
+          "scale_status": "calibrated",
+          "calibrated_axis": "height",
+          "stl_axes": "dragonfly_z_up",
+          "stl_units": "mm",
+          "observed": {
+            "dimensions_native": {"width": 91.73, "depth": 201.355, "height": 100},
+            "faces": 40000,
+            "connected_parts": 2,
+            "watertight": true
+          }
+        },
+        {
+          "id": "cleaned",
+          "provider": "same_saved_model_manual_cleanup",
+          "scale_status": "calibrated",
+          "calibrated_axis": "height",
+          "stl_axes": "dragonfly_z_up",
+          "stl_units": "mm",
+          "observed": {
+            "dimensions_native": {"width": 78.576, "depth": 71.537, "height": 100},
+            "faces": 29206,
+            "connected_parts": 1,
+            "watertight": true
+          }
+        }
+      ]
+    }
+  ]
+}
