@@ -16,6 +16,7 @@ import hashlib
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from PIL import Image, UnidentifiedImageError
 
@@ -207,7 +208,7 @@ def _model_response(base_url: str, job_id: str, label: str, generated, edit_meta
     return payload
 
 
-def _run_generation(job_id: str, base_url: str, label: str, confidence: float, image_path: Path | None, prompt: str | None, quality_mode: str) -> None:
+def _run_generation(job_id: str, base_url: str, label: str, confidence: float, image_path: Path | None, prompt: str | None, quality_mode: str, isolation_report: dict | None = None) -> None:
     job = JOBS[job_id]
     photo_reconstruction = image_path is not None
     job.update(status="processing", progress=5, stage="validating", stage_detail="Checking photo dimensions and image quality.")
@@ -225,8 +226,10 @@ def _run_generation(job_id: str, base_url: str, label: str, confidence: float, i
             job.update(progress=12, stage="preprocessing", stage_detail="Resizing and normalizing photo for the memory-limited reconstruction service.")
             active_stage = "preprocessing"
             with PREPROCESSING_LOCK:
-                prepared_path, prep_report = prepare_reconstruction_image(image_path, UPLOADS_DIR, quality_mode, job_id)
+                prepared_path, prep_report = prepare_reconstruction_image(image_path, UPLOADS_DIR, quality_mode, job_id, skip_segmentation=isolation_report is not None)
             preprocessing = prep_report.as_dict()
+            if isolation_report is not None:
+                preprocessing["isolation"] = isolation_report
             image_path.unlink(missing_ok=True)
             _log_reconstruction_event(job_id, "preprocessing_complete", provider=provider_name, input_dimensions=input_dimensions, processed_dimensions=prep_report.output_dimensions, segmenter=prep_report.foreground_segmenter, crop_applied=prep_report.object_crop_applied, processed_bytes=prepared_path.stat().st_size)
             job.update(progress=25, stage="preprocessed", stage_detail="Photo normalized; submitting reconstruction.", preprocessing=preprocessing)
@@ -301,7 +304,7 @@ def _present_job(job, base_url: str) -> GeometryJobResponse:
     return GeometryJobResponse(**data)
 
 
-def _create_geometry_job(request: Request, background: BackgroundTasks, label: str, confidence: float, image_path: Path | None = None, prompt: str | None = None, quality_mode: str = "STANDARD", owner: dict | None = None, source_file: str | None = None, idempotency_key: str | None = None, fingerprint: str | None = None) -> GeometryJobResponse:
+def _create_geometry_job(request: Request, background: BackgroundTasks, label: str, confidence: float, image_path: Path | None = None, prompt: str | None = None, quality_mode: str = "STANDARD", owner: dict | None = None, source_file: str | None = None, idempotency_key: str | None = None, fingerprint: str | None = None, isolation_report: dict | None = None) -> GeometryJobResponse:
     owner_id = owner["id"] if owner else None
     provider = ProceduralProvider() if image_path is None else select_provider()
     provider_kind = "mock_test" if provider.name == "mock-test" else "procedural_fallback" if provider.name == "procedural-parametric" else "ai"
@@ -331,7 +334,7 @@ def _create_geometry_job(request: Request, background: BackgroundTasks, label: s
             RUNTIME.artifacts.delete_files([source_file])
         response = _present_job(job, public_base(request))
         return response.model_copy(update={"replayed": True})
-    background.add_task(_run_generation, job["job_id"], public_base(request), label, confidence, image_path, prompt, quality_mode)
+    background.add_task(_run_generation, job["job_id"], public_base(request), label, confidence, image_path, prompt, quality_mode, isolation_report)
     return _present_job(job, public_base(request))
 
 
@@ -540,7 +543,7 @@ async def generate_geometry_from_image(request: Request, background: BackgroundT
     try:
         with Image.open(BytesIO(content)) as source:
             source.verify()
-    except (UnidentifiedImageError, OSError, ValueError):
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
         raise HTTPException(status_code=400, detail="The uploaded file is not a valid image") from None
     fingerprint_suffix = "" if isolation == "off" else f"|{isolation}|{crop_box}|{int(mask_background)}"
     fingerprint = hashlib.sha256(content + f"|{label}|{confidence}|{quality_mode}{fingerprint_suffix}".encode()).hexdigest()
@@ -548,9 +551,11 @@ async def generate_geometry_from_image(request: Request, background: BackgroundT
     isolation_report = None
     if isolation != "off" and not (idempotency_key and JOBS.repo.find_job_by_idempotency(auth[0]["id"] if auth else "guest", idempotency_key)):
         from .image_intelligence import IsolationError, isolate_for_submission, parse_crop_box
-        try:
+        def isolate():
             with PREPROCESSING_LOCK:
-                content, isolation_report = isolate_for_submission(content, isolation, parse_crop_box(crop_box), alpha=False, mask_background=mask_background)
+                return isolate_for_submission(original_content, isolation, parse_crop_box(crop_box), alpha=False, mask_background=mask_background)
+        try:
+            content, isolation_report = await run_in_threadpool(isolate)
         except IsolationError as error:
             raise HTTPException(status_code=422, detail={"code": error.code, "message": str(error)}) from None
     if idempotency_key:
@@ -563,7 +568,7 @@ async def generate_geometry_from_image(request: Request, background: BackgroundT
     image_path.write_bytes(content)
     source_file = RUNTIME.artifacts.save_source_image(original_content, image.filename or "scan.jpg").name if auth else None
     detected = classify_label(label, image_path.name if image_path else None)
-    return _create_geometry_job(request, background, detected, confidence, image_path=image_path, quality_mode=quality_mode, owner=auth[0] if auth else None, source_file=source_file, idempotency_key=idempotency_key, fingerprint=fingerprint)
+    return _create_geometry_job(request, background, detected, confidence, image_path=image_path, quality_mode=quality_mode, owner=auth[0] if auth else None, source_file=source_file, idempotency_key=idempotency_key, fingerprint=fingerprint, isolation_report=isolation_report)
 
 @app.post("/v1/geometry/edit", response_model=GeometryJobResponse, status_code=202)
 def edit_geometry(payload: EditRequest, request: Request, background: BackgroundTasks, idempotency_key: Optional[str] = Header(default=None), auth=Depends(optional_auth)):

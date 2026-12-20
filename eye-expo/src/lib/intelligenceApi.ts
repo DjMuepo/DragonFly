@@ -56,7 +56,7 @@ export type IsolationPreview = {
   preview_png_base64: string; submission_bytes: number; original_preserved: boolean; note: string; processing_ms: number;
 };
 
-/** Exactly what a confirmed isolation would send to the provider. Never starts a job or calls a provider. */
+/** Preview the isolated photo before normalization. Never starts a job or calls a provider. */
 export async function previewIsolation(source: Blob | { uri: string }, options: { cropBox?: [number, number, number, number]; maskBackground?: boolean }, signal?: AbortSignal): Promise<IsolationPreview> {
   const form = new FormData();
   if (typeof Blob !== 'undefined' && source instanceof Blob) form.append('image', source, 'photo.jpg');

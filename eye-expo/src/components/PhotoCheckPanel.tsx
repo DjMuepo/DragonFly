@@ -21,20 +21,26 @@ export function PhotoCheckPanel({ uri, onResult }: { uri: string; onResult?: (ch
     try {
       let source: Blob | { uri: string };
       if (typeof window !== 'undefined' && typeof document !== 'undefined') {
-        const res = await fetch(uri, { signal: controller.signal });
+        // Browser blob reads are not abortable safely on every WebKit version.
+        // Invalidation below still prevents stale checks from changing state.
+        const res = await fetch(uri);
+        if (!res.ok) throw new Error('The original photo could not be read.');
         source = await res.blob();
       } else source = { uri };
-      const check = await checkPhoto(source, controller.signal);
+      if (controller.signal.aborted) return;
+      const signal = typeof document === 'undefined' ? controller.signal : undefined;
+      const check = await checkPhoto(source, signal);
       if (!controller.signal.aborted) { setResult(check); onResult?.(check); }
     } catch (e: any) {
       if (!controller.signal.aborted) setError(e?.message || 'The photo check could not run. You can still continue.');
     } finally {
+      if (abort.current === controller) abort.current = null;
       if (!controller.signal.aborted) setLoading(false);
     }
   };
 
   useEffect(() => () => abort.current?.abort(), []);
-  useEffect(() => { setResult(null); setError(null); onResult?.(null); }, [uri]);
+  useEffect(() => { abort.current?.abort(); setLoading(false); setResult(null); setError(null); onResult?.(null); return () => abort.current?.abort(); }, [uri]);
 
   const views = suggestViews({ shape: 'unknown', captured: ['front'], multiViewInference: !!result && result.provider.multi_view_inference });
   return (
@@ -51,11 +57,11 @@ export function PhotoCheckPanel({ uri, onResult }: { uri: string; onResult?: (ch
           {result.isolation.preview_png_base64 ? <Image source={{ uri: `data:image/png;base64,${result.isolation.preview_png_base64}` }} style={styles.preview} accessibilityLabel="Object outline preview" /> : null}
           <Text style={styles.text}>Object outline: {result.isolation.status === 'ok' ? 'found' : result.isolation.status === 'uncertain' ? 'uncertain' : 'not found'}. {result.isolation.reasons.join(' ')}</Text>
           {isolationMode === 'confirmed' ? <Text style={styles.text}>Isolation: a confirmed selection will be used (see below).</Text> : (
-            <Pressable style={[styles.btn, isolationMode === 'auto' && styles.btnOn]} onPress={() => setIsolationMode(isolationMode === 'auto' ? 'off' : 'auto')} accessibilityRole="switch" accessibilityState={{ checked: isolationMode === 'auto' }} testID="photo-check-auto-isolation">
+            <Pressable style={[styles.btn, isolationMode === 'auto' && styles.btnOn]} disabled={result.isolation.status !== 'ok' && isolationMode !== 'auto'} onPress={() => setIsolationMode(isolationMode === 'auto' ? 'off' : 'auto')} accessibilityRole="switch" accessibilityState={{ checked: isolationMode === 'auto' }} testID="photo-check-auto-isolation">
               <Text style={styles.btnText}>{isolationMode === 'auto' ? 'Automatic isolation: ON (tap to turn off)' : 'Automatic isolation (uses the detected outline)'}</Text>
             </Pressable>
           )}
-          {isolationMode === 'auto' && result.isolation.status !== 'ok' ? <Text style={styles.warn}>The outline is uncertain; generation will stop rather than guess. Select the object manually below, retake on a plain background, or turn isolation off.</Text> : null}
+          {result.isolation.status !== 'ok' ? <Text style={styles.warn}>The outline is uncertain; automatic isolation will not guess. Select the object manually below, retake on a plain background, or turn isolation off.</Text> : null}
           <Pressable onPress={() => setGuide(!guide)} accessibilityRole="button" accessibilityState={{ expanded: guide }}><Text style={styles.link}>{guide ? 'Hide extra-angle tips' : 'Extra-angle tips'}</Text></Pressable>
           {guide ? <View>
             <Text style={styles.text}>{multiPhotoDisclosure(result.provider.multi_view_inference)}</Text>

@@ -164,7 +164,7 @@ def install(m) -> None:
             "provider": caps,
             "multi_view_inference": caps["multi_view_inference"],
             "note": "The reconstruction provider reads exactly one photo. Extra photos help you pick the best view but do not change the reconstruction." if not caps["multi_view_inference"] else "",
-            "features": ["photo_check", "isolation_preview", "confirmed_crop", "geometry_analysis", "component_cleanup", "cleanup_plan", "orientation", "quality_report", "axis_frame", "busy_retry_after", "component_pick_overlay"],
+            "features": ["photo_check", "isolation_preview", "confirmed_crop", "geometry_analysis", "component_cleanup", "cleanup_plan", "orientation", "quality_report", "axis_frame", "busy_retry_after", "component_pick_overlay", "conservative_isolation_v2"],
             "concurrency": {"heavy_slots": 1, "busy_wait_seconds": HEAVY_WAIT_SECONDS, "busy_max_waiters": HEAVY_MAX_WAITERS, "busy_retry_after_seconds": HEAVY_RETRY_AFTER_SECONDS},
         }
 
@@ -195,7 +195,7 @@ def install(m) -> None:
 
     @app.post("/v1/geometry/isolation-preview")
     async def isolation_preview(image: UploadFile = File(...), crop_box: Optional[str] = Form(default=None), mask_background: bool = Form(default=False), auth=Depends(optional_auth)):
-        """Show exactly what a confirmed isolation would send to the provider. No job is created and no provider is called."""
+        """Show the confirmed isolation before provider-specific resizing/normalization. No job is created and no provider is called."""
         limit = getattr(RUNTIME.settings, "upload_max_bytes", PHOTO_MAX_BYTES_FALLBACK)
         content = await image.read(limit + 1)
         if not content or len(content) > limit:
@@ -214,7 +214,7 @@ def install(m) -> None:
                 "preview_png_base64": base64.b64encode(ii.submission_preview_png(submission)).decode("ascii"),
                 "submission_bytes": len(submission),
                 "original_preserved": True,
-                "note": "This is the single image the reconstruction provider would receive. Your original photo is kept unchanged with the project.",
+                "note": "This previews the isolated photo before normal resizing. A generation uses one photo; the original is kept unchanged with the project.",
                 "processing_ms": int((time.time() - started) * 1000),
             }
         return await run_in_threadpool(guarded, work)

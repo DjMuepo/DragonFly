@@ -37,6 +37,7 @@ class MockBackend {
   failNextAnalysisWith: number | null = null;
   failNextResultPreview = false;
   paidCalls = 0;
+  nextIsolationPreviewGate: Promise<void> | null = null;
   cursorPuts: number[] = [];
 
   revisionView(r: Rev) {
@@ -112,7 +113,12 @@ class MockBackend {
       const data = request.postData() || '';
       const crop = data.match(/name="crop_box"\r?\n\r?\n([^\r\n]+)/)?.[1] || null;
       const mask = /name="mask_background"\r?\n\r?\n(true)/.test(data);
-      return json({ ok: true, isolation: { mode: 'confirmed', segmentation_status: 'uncertain', crop_segmentation_status: 'ok', reasons: [], crop_box: crop ? crop.split(',').map(Number) : null, mask_applied: mask, output_dimensions: [256, 300], original_preserved: true }, preview_png_base64: PNG_1X1.toString('base64'), submission_bytes: 12000, original_preserved: true, note: 'This is the single image the reconstruction provider would receive. Your original photo is kept unchanged with the project.', processing_ms: 7 });
+      const gate = this.nextIsolationPreviewGate;
+      this.nextIsolationPreviewGate = null;
+      if (gate) await gate;
+      const result = json({ ok: true, isolation: { mode: 'confirmed', segmentation_status: 'uncertain', crop_segmentation_status: 'ok', reasons: [], crop_box: crop ? crop.split(',').map(Number) : null, mask_applied: mask, output_dimensions: [256, 300], original_preserved: true }, preview_png_base64: PNG_1X1.toString('base64'), submission_bytes: 12000, original_preserved: true, note: 'This previews the isolated photo before normal resizing.', processing_ms: 7 });
+      // On web the delayed preview must finish; the app discards its stale result.
+      return result;
     }
     const model = p.match(/^\/v1\/projects\/p1\/models\/([^/]+)(?:\/(.*))?$/);
     if (model) {
@@ -425,16 +431,29 @@ async function run() {
     await byId(page, 'photo-check-run').click();
     await byId(page, 'photo-check-result').waitFor({ timeout: 15000 });
     assert((await byId(page, 'photo-check-result').innerText()).includes('More than one object'), 'photo check findings shown');
+    assert(await byId(page, 'photo-check-auto-isolation').isDisabled(), 'uncertain outline cannot enable automatic isolation');
     await byId(page, 'isolation-start').click();
     await byId(page, 'isolation-crop-rect').waitFor({ timeout: 15000 });
     const cropFromDetection = await byId(page, 'isolation-crop-text').innerText();
-    assert(!cropFromDetection.includes('Whole photo'), 'detected outline pre-fills the selection');
+    assert(cropFromDetection.includes('Whole photo'), 'uncertain outline never preselects only the largest region');
     const photoBox = (await byId(page, 'isolation-photo').boundingBox())!;
     await byId(page, 'isolation-photo').click({ position: { x: photoBox.width * 0.1, y: photoBox.height * 0.1 } });
     await byId(page, 'isolation-photo').click({ position: { x: photoBox.width * 0.9, y: photoBox.height * 0.9 } });
     await byId(page, 'isolation-shrink').click();
     const adjusted = await byId(page, 'isolation-crop-text').innerText();
     assert(adjusted !== cropFromDetection, 'taps and nudges adjust the selection');
+    assert((await byId(page, 'isolation-mask-toggle').innerText()).includes('Keep the background'), 'manual masking is opt-in');
+    let releasePreview!: () => void;
+    backend.nextIsolationPreviewGate = new Promise<void>((resolve) => { releasePreview = resolve; });
+    await byId(page, 'isolation-preview-button').click();
+    await waitForCall(backend, (c) => c.path === '/v1/geometry/isolation-preview', 'delayed preview POST');
+    await byId(page, 'isolation-grow').click();
+    const staleResponse = page.waitForResponse((response) => response.url().endsWith('/v1/geometry/isolation-preview') && response.status() === 200);
+    releasePreview();
+    await (await staleResponse).finished();
+    await page.waitForTimeout(500);
+    assert(!(await byId(page, 'isolation-confirm').isVisible()), 'late preview cannot approve a different crop');
+    await byId(page, 'isolation-mask-toggle').click();
     await byId(page, 'isolation-preview-button').click();
     await byId(page, 'isolation-preview').waitFor({ timeout: 15000 });
     const previewCall = await waitForCall(backend, (c) => c.path === '/v1/geometry/isolation-preview', 'isolation preview POST');

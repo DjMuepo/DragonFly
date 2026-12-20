@@ -47,7 +47,7 @@ class ImagePreprocessingReport:
         return value
 
 
-def prepare_reconstruction_image(image_path: Path, uploads_dir: Path, quality_mode: str = "STANDARD", job_id: str | None = None) -> tuple[Path, ImagePreprocessingReport]:
+def prepare_reconstruction_image(image_path: Path, uploads_dir: Path, quality_mode: str = "STANDARD", job_id: str | None = None, *, skip_segmentation: bool = False) -> tuple[Path, ImagePreprocessingReport]:
     mode = quality_mode.strip().upper()
     if mode not in QUALITY_MAX_EDGE:
         raise ValueError("Choose FAST, STANDARD, or HIGH_QUALITY reconstruction quality.")
@@ -101,7 +101,7 @@ def prepare_reconstruction_image(image_path: Path, uploads_dir: Path, quality_mo
 
     uploads_dir.mkdir(parents=True, exist_ok=True)
     max_edge = QUALITY_MAX_EDGE[mode]
-    if os.environ.get("EYE_LOCAL_SEGMENTATION", "0").strip() == "1":
+    if not skip_segmentation and os.environ.get("EYE_LOCAL_SEGMENTATION", "0").strip() == "1":
         try:
             from rembg import remove
         except ImportError as error:
@@ -130,7 +130,7 @@ def prepare_reconstruction_image(image_path: Path, uploads_dir: Path, quality_mo
     else:
         output_path = uploads_dir / f"prepared_{uuid4().hex}.jpg"
         image.save(output_path, format="JPEG", quality=88, optimize=False)
-        report = ImagePreprocessingReport(mode, source_dimensions, image.size, "bypassed_resource_safe", False, image.size != source_dimensions, exif_orientation=orientation, input_format=image_format or "unknown", alpha_composited=alpha_composited, image_sha256=hashlib.sha256(output_path.read_bytes()).hexdigest())
+        report = ImagePreprocessingReport(mode, source_dimensions, image.size, "isolation_reviewed_no_second_mask" if skip_segmentation else "bypassed_resource_safe", False, image.size != source_dimensions, exif_orientation=orientation, input_format=image_format or "unknown", alpha_composited=alpha_composited, image_sha256=hashlib.sha256(output_path.read_bytes()).hexdigest())
         image.close()
 
     LOGGER.info(

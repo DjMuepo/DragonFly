@@ -9,7 +9,9 @@ const STEP = 0.05;
 
 async function loadSource(uri: string): Promise<Blob | { uri: string }> {
   if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    // Do not abort a browser blob URL read; WebKit can surface a page-level access-control error.
     const res = await fetch(uri);
+    if (!res.ok) throw new Error("The original photo could not be read.");
     return res.blob();
   }
   return { uri };
@@ -17,7 +19,7 @@ async function loadSource(uri: string): Promise<Blob | { uri: string }> {
 
 /**
  * Manual object isolation: the original photograph is never modified. The user selects a crop (tap two corners or
- * nudge edges), previews exactly what would be sent to the provider, then confirms, adjusts, or continues without it.
+ * nudge edges), previews the isolated photo before normalization, then confirms, adjusts, or continues without it.
  */
 export function IsolationPanel({ uri, check }: { uri: string; check: PhotoCheck | null }) {
   const isolationMode = useSnapStore((s) => s.isolationMode);
@@ -25,38 +27,69 @@ export function IsolationPanel({ uri, check }: { uri: string; check: PhotoCheck 
   const setIsolationSelection = useSnapStore((s) => s.setIsolationSelection);
   const [step, setStep] = useState<Step>(isolationMode === 'confirmed' ? 'confirmed' : 'idle');
   const [crop, setCrop] = useState<CropBox>(WHOLE_PHOTO);
-  const [maskBackground, setMaskBackground] = useState(true);
+  const [maskBackground, setMaskBackground] = useState(false);
   const [firstCorner, setFirstCorner] = useState<{ x: number; y: number } | null>(null);
   const [layout, setLayout] = useState({ width: 0, height: 0 });
   const [photo, setPhoto] = useState({ width: 0, height: 0 });
   const [preview, setPreview] = useState<IsolationPreview | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [detected, setDetected] = useState<number[] | null>(check?.isolation.bbox ?? null);
+  const [detected, setDetected] = useState<number[] | null>(check?.isolation.status === "ok" ? check.isolation.bbox ?? null : null);
   const abort = useRef<AbortController | null>(null);
+  const approvedPreview = useRef<{ uri: string; crop: CropBox; mask: boolean } | null>(null);
+  const invalidate = () => {
+    approvedPreview.current = null;
+    abort.current?.abort();
+    setLoading(false); setPreview(null); setError(null);
+  };
 
   useEffect(() => {
-    Image.getSize(uri, (width, height) => setPhoto({ width, height }), () => setPhoto({ width: 0, height: 0 }));
-    setStep('idle'); setCrop(WHOLE_PHOTO); setPreview(null); setError(null); setFirstCorner(null);
-    return () => abort.current?.abort();
+    let active = true;
+    approvedPreview.current = null;
+    abort.current?.abort();
+    setLoading(false); setDetected(null); setPhoto({ width: 0, height: 0 });
+    Image.getSize(uri, (width, height) => { if (active) setPhoto({ width, height }); }, () => { if (active) setPhoto({ width: 0, height: 0 }); });
+    const state = useSnapStore.getState();
+    const confirmed = state.heroUri === uri && state.isolationMode === 'confirmed';
+    setStep(confirmed ? 'confirmed' : 'idle');
+    setCrop(confirmed ? state.isolationCropBox ?? WHOLE_PHOTO : WHOLE_PHOTO);
+    setMaskBackground(confirmed ? state.isolationMaskBackground : false);
+    setPreview(null); setError(null); setFirstCorner(null);
+    return () => { active = false; abort.current?.abort(); approvedPreview.current = null; };
   }, [uri]);
-  useEffect(() => { if (check?.isolation.bbox) setDetected(check.isolation.bbox); }, [check]);
+  useEffect(() => { setDetected(check?.isolation.status === 'ok' ? check.isolation.bbox ?? null : null); }, [check]);
 
   const startSelection = async () => {
-    setError(null); setPreview(null); setStep('select');
-    if (!detected) {
-      try {
-        setLoading(true);
-        const result = await checkPhoto(await loadSource(uri));
-        setDetected(result.isolation.bbox ?? null);
-        const suggested = cropFromDetection(result.isolation.bbox);
+    invalidate(); setStep('select'); setFirstCorner(null);
+    setIsolationMode('off'); setIsolationSelection(undefined, false);
+    if (check) {
+      const suggested = check.isolation.status === 'ok' ? cropFromDetection(check.isolation.bbox) : null;
+      setCrop(suggested ?? WHOLE_PHOTO);
+      return;
+    }
+    if (detected) { setCrop(cropFromDetection(detected) ?? WHOLE_PHOTO); return; }
+    setCrop(WHOLE_PHOTO);
+    const controller = new AbortController();
+    abort.current = controller;
+    try {
+      setLoading(true);
+      const source = await loadSource(uri);
+      if (controller.signal.aborted) return;
+      // On web, cancel logically and discard the response instead of aborting
+      // a browser upload. No stale response can update the selection.
+      const signal = typeof document === 'undefined' ? controller.signal : undefined;
+      const result = await checkPhoto(source, signal);
+      if (!controller.signal.aborted) {
+        const found = result.isolation.status === 'ok' ? result.isolation.bbox ?? null : null;
+        setDetected(found);
+        const suggested = cropFromDetection(found);
         if (suggested) setCrop(suggested);
-      } catch {
-        // Detection is optional; the user can still crop by hand.
-      } finally { setLoading(false); }
-    } else {
-      const suggested = cropFromDetection(detected);
-      if (suggested) setCrop(suggested);
+      }
+    } catch {
+      // Detection is optional; the user can still crop by hand.
+    } finally {
+      if (abort.current === controller) abort.current = null;
+      if (!controller.signal.aborted) setLoading(false);
     }
   };
 
@@ -65,37 +98,45 @@ export function IsolationPanel({ uri, check }: { uri: string; check: PhotoCheck 
     if (typeof locationX !== 'number' || typeof locationY !== 'number') return;
     const point = pointFromLayout({ x: locationX, y: locationY }, layout, photo);
     if (!point) return;
-    if (!firstCorner) { setFirstCorner(point); return; }
+    if (!firstCorner) { invalidate(); setFirstCorner(point); return; }
     setCrop(cropFromCorners(firstCorner, point));
     setFirstCorner(null);
-    setPreview(null);
+    invalidate();
   };
 
   const runPreview = async () => {
-    abort.current?.abort();
+    invalidate();
     const controller = new AbortController();
     abort.current = controller;
+    const selection = { uri, crop: [...crop] as CropBox, mask: maskBackground };
     setLoading(true); setError(null);
     try {
-      const result = await previewIsolation(await loadSource(uri), { cropBox: isWholePhoto(crop) ? undefined : crop, maskBackground }, controller.signal);
-      if (!controller.signal.aborted) { setPreview(result); setStep('preview'); }
+      const source = await loadSource(uri);
+      if (controller.signal.aborted) return;
+      const signal = typeof document === 'undefined' ? controller.signal : undefined;
+      const result = await previewIsolation(source, { cropBox: selection.crop, maskBackground: selection.mask }, signal);
+      if (!controller.signal.aborted) { approvedPreview.current = selection; setPreview(result); setStep('preview'); }
     } catch (e: any) {
       if (!controller.signal.aborted) setError(e?.message || 'The isolation preview could not be produced.');
     } finally {
+      if (abort.current === controller) abort.current = null;
       if (!controller.signal.aborted) setLoading(false);
     }
   };
 
   const confirm = () => {
-    setIsolationSelection(isWholePhoto(crop) ? undefined : crop, maskBackground);
+    const approved = approvedPreview.current;
+    if (!approved || approved.uri !== uri || approved.mask !== maskBackground ||
+        approved.crop.some((v, i) => v !== crop[i]) || useSnapStore.getState().heroUri !== uri) return;
+    setIsolationSelection(approved.crop, approved.mask);
     setIsolationMode('confirmed');
     setStep('confirmed');
   };
 
-  const skip = () => { setIsolationMode('off'); setIsolationSelection(undefined, false); setStep('idle'); setPreview(null); };
-  const adjust = () => { setStep('select'); setPreview(null); };
+  const skip = () => { invalidate(); setIsolationMode('off'); setIsolationSelection(undefined, false); setStep('idle'); };
+  const adjust = () => { invalidate(); setIsolationMode('off'); setIsolationSelection(undefined, false); setStep('select'); };
   const rect = step === 'select' || step === 'preview' ? rectInLayout(crop, layout, photo) : null;
-  const update = (next: CropBox) => { setCrop(next); setPreview(null); };
+  const update = (next: CropBox) => { invalidate(); setCrop(next); setFirstCorner(null); };
 
   return (
     <View style={styles.panel} testID="isolation-panel">
@@ -132,21 +173,21 @@ export function IsolationPanel({ uri, check }: { uri: string; check: PhotoCheck 
                 {detected ? <Pressable style={styles.btnSmall} onPress={() => { const d = cropFromDetection(detected); if (d) update(d); }} accessibilityRole="button" testID="isolation-use-detected"><Text style={styles.btnText}>Use detected outline</Text></Pressable> : null}
                 <Pressable style={styles.btnSmall} onPress={() => update(WHOLE_PHOTO)} accessibilityRole="button" testID="isolation-whole"><Text style={styles.btnText}>Whole photo</Text></Pressable>
               </View>
-              <Pressable onPress={() => { setMaskBackground(!maskBackground); setPreview(null); }} accessibilityRole="switch" accessibilityState={{ checked: maskBackground }} testID="isolation-mask-toggle"><Text style={styles.link}>{maskBackground ? '☑ Also neutralise the background inside the selection (when it can be separated)' : '☐ Keep the background inside the selection'}</Text></Pressable>
+              <Pressable onPress={() => { invalidate(); setMaskBackground(!maskBackground); }} accessibilityRole="switch" accessibilityState={{ checked: maskBackground }} testID="isolation-mask-toggle"><Text style={styles.link}>{maskBackground ? '☑ Also neutralise the background inside the selection (when it can be separated)' : '☐ Keep the background inside the selection'}</Text></Pressable>
             </View>
           ) : null}
-          {loading ? <View style={styles.row}><ActivityIndicator /><Text style={styles.text}>Preparing preview…</Text><Pressable onPress={() => { abort.current?.abort(); setLoading(false); }} accessibilityRole="button"><Text style={styles.link}>Cancel</Text></Pressable></View> : null}
+          {loading ? <View style={styles.row}><ActivityIndicator /><Text style={styles.text}>Preparing preview…</Text><Pressable onPress={() => { invalidate(); }} accessibilityRole="button"><Text style={styles.link}>Cancel</Text></Pressable></View> : null}
           {error ? <Text style={styles.error} accessibilityRole="alert" testID="isolation-error">{error}</Text> : null}
           {preview ? (
             <View style={styles.card} testID="isolation-preview">
-              <Text style={styles.cardTitle}>This is what will be reconstructed</Text>
+              <Text style={styles.cardTitle}>Review the isolated photo</Text>
               <Image source={{ uri: `data:image/png;base64,${preview.preview_png_base64}` }} style={styles.preview} accessibilityLabel="Isolated object preview" resizeMode="contain" />
               <Text style={styles.small}>{preview.isolation.output_dimensions[0]}×{preview.isolation.output_dimensions[1]} px · background {preview.isolation.mask_applied ? 'neutralised' : 'kept (plain crop)'}{preview.isolation.reasons.length ? ` · ${preview.isolation.reasons.join(' ')}` : ''}</Text>
               <Text style={styles.small}>{preview.note}</Text>
             </View>
           ) : null}
           <View style={styles.actions}>
-            {step === 'select' ? <Pressable style={[styles.btn, loading && styles.disabled]} disabled={loading} onPress={() => void runPreview()} accessibilityRole="button" testID="isolation-preview-button"><Text style={styles.btnText}>Preview isolated object</Text></Pressable> : null}
+            {step === 'select' ? <Pressable style={[styles.btn, loading && styles.disabled]} disabled={loading || !!firstCorner} onPress={() => void runPreview()} accessibilityRole="button" testID="isolation-preview-button"><Text style={styles.btnText}>Preview isolated object</Text></Pressable> : null}
             {step === 'preview' ? <Pressable style={styles.btnPrimary} onPress={confirm} accessibilityRole="button" testID="isolation-confirm"><Text style={styles.btnText}>Use this for 3D generation</Text></Pressable> : null}
             {step === 'preview' ? <Pressable style={styles.btnSmall} onPress={adjust} accessibilityRole="button" testID="isolation-adjust"><Text style={styles.btnText}>Adjust selection</Text></Pressable> : null}
             <Pressable style={styles.btnDark} onPress={skip} accessibilityRole="button" testID="isolation-skip"><Text style={styles.btnText}>Continue without isolation</Text></Pressable>
@@ -156,7 +197,7 @@ export function IsolationPanel({ uri, check }: { uri: string; check: PhotoCheck 
       {step === 'confirmed' ? (
         <View style={styles.card} testID="isolation-confirmed">
           <Text style={styles.cardTitle}>Isolation confirmed</Text>
-          <Text style={styles.text}>{isWholePhoto(crop) ? 'The detected outline will be used.' : `Selection: ${describeCrop(crop)}.`} {maskBackground ? 'Background will be neutralised where it can be separated.' : 'Background inside the selection is kept.'} Your original photo stays saved with the project.</Text>
+          <Text style={styles.text}>{isWholePhoto(crop) ? 'The whole photo will be used.' : `Selection: ${describeCrop(crop)}.`} {maskBackground ? 'Background will be neutralised only if the outline is unambiguous; otherwise the crop is kept.' : 'Background inside the selection is kept.'} Your original photo stays saved with the project.</Text>
           <View style={styles.actions}>
             <Pressable style={styles.btnSmall} onPress={adjust} accessibilityRole="button" testID="isolation-retry"><Text style={styles.btnText}>Change selection</Text></Pressable>
             <Pressable style={styles.btnDark} onPress={skip} accessibilityRole="button" testID="isolation-skip-confirmed"><Text style={styles.btnText}>Continue without isolation</Text></Pressable>
