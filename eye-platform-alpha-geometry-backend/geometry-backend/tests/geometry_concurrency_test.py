@@ -231,4 +231,50 @@ assert len(PROVIDER_CALLS) == paid_calls_after_generation, "no intelligence endp
 caps = client.get("/v1/geometry/capabilities").json()
 assert "busy_retry_after" in caps["features"] and caps["concurrency"]["heavy_slots"] == 1
 print("cleanup persisted revision 1, undo restored cursor 0, stale base refused, no paid calls")
+# ---------------------------------------------------------------- 7. read-only sampled thickness (no paid calls)
+T = f"/v1/projects/{project}/models/{m0}/sampled-thickness"
+assert client.get(T, params={"revision_id": rev0}).status_code == 401
+r = client.get(T, headers=H, params={"revision_id": "wrong-revision"})
+assert r.status_code == 409 and r.json()["detail"]["code"] == "revision_stale", r.text
+r = client.get(T, headers=H, params={"revision_id": rev0})
+assert r.status_code == 200 and r.json()["status"] == "not_measured", r.text
+assert r.json()["minimum_sampled_mm"] is None
+assert len(PROVIDER_CALLS) == paid_calls_after_generation
+
+# Generate a known analytic box through the existing fake provider, calibrate it and measure its saved revision.
+def fake_box_reconstruct(request, models_dir, allow_procedural_fallback=False):
+    PROVIDER_CALLS.append(request.job_id)
+    path = models_dir / "precision-test-box.glb"
+    mesh = trimesh.creation.box(extents=[1, 1, 1])
+    mesh.export(path); mesh.export(path.with_suffix(".stl"))
+    return ReconstructionOutput(engine="replicate-remote-gpu", model_name=path.name, model_path=path, stl_name=path.with_suffix(".stl").name, stl_path=path.with_suffix(".stl"), detected_family="object", notes="analytic fixture", provider_kind="ai")
+
+main.reconstruct = fake_box_reconstruct
+box_job = client.post("/v1/geometry/generate-from-image", headers=H, data={"label": "box"}, files={"image": ("box.jpg", photo(), "image/jpeg")})
+assert box_job.status_code in (200, 202), box_job.text
+box_done = wait(box_job.json()["job_id"], token)
+assert box_done["status"] == "done", box_done
+box = box_done["result"]
+box_project = box["project_id"]
+cal = client.post("/v1/geometry/calibrate", headers={**H, **key()}, json={"label":"box", "model_url":box["model_url"], "project_id":box_project, "measurement":"20 mm tall"})
+assert cal.status_code == 202, cal.text
+cal_done = wait(cal.json()["job_id"], token)
+assert cal_done["status"] == "done", cal_done
+calibrated = cal_done["result"]
+T = f"/v1/projects/{box_project}/models/{name_of(calibrated['model_url'])}/sampled-thickness"
+before = client.get(f"/v1/projects/{box_project}", headers=H).json()["project"]
+before_calls = len(PROVIDER_CALLS)
+r = client.get(T, headers=H, params={"revision_id": calibrated["revision_id"]})
+assert r.status_code == 200, r.text
+measured = r.json()
+assert measured["status"] == "sampled" and abs(measured["minimum_sampled_mm"] - 20) < 0.001, measured
+assert measured["revision_id"] == calibrated["revision_id"]
+after = client.get(f"/v1/projects/{box_project}", headers=H).json()["project"]
+assert (before["revision_count"], before["cursor_index"]) == (after["revision_count"], after["cursor_index"])
+assert len(PROVIDER_CALLS) == before_calls and ir.HEAVY._value == 1
+
+other = client.post("/v1/auth/signup", json={"email":"thickness-other@example.com", "password":"correct horse battery", "name":"other"}).json()["token"]
+r = client.get(T, headers=auth(other), params={"revision_id":calibrated["revision_id"]})
+assert r.status_code in (403, 404), r.text
+print("sampled thickness: calibrated 20 mm cube, stale/unauthorized requests refused, no new revision or paid calls")
 print("geometry_concurrency_test OK")

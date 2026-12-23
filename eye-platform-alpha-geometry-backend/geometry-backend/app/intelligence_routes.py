@@ -26,6 +26,7 @@ from . import geometry_analysis as ga
 from . import image_intelligence as ii
 from . import orientation as ori
 from .mesh_editing import validate_for_print
+from .precision_thickness import estimate_thickness
 from .mesh_factory import infer_preset, slugify
 from .physical_units import load_scale_metadata, save_scale_metadata, write_stl
 from .projects import ProjectError
@@ -164,7 +165,7 @@ def install(m) -> None:
             "provider": caps,
             "multi_view_inference": caps["multi_view_inference"],
             "note": "The reconstruction provider reads exactly one photo. Extra photos help you pick the best view but do not change the reconstruction." if not caps["multi_view_inference"] else "",
-            "features": ["photo_check", "isolation_preview", "confirmed_crop", "geometry_analysis", "component_cleanup", "cleanup_plan", "orientation", "quality_report", "axis_frame", "busy_retry_after", "component_pick_overlay", "conservative_isolation_v2"],
+            "features": ["photo_check", "isolation_preview", "confirmed_crop", "geometry_analysis", "component_cleanup", "cleanup_plan", "orientation", "quality_report", "axis_frame", "busy_retry_after", "component_pick_overlay", "conservative_isolation_v2", "sampled_thickness_v1"],
             "concurrency": {"heavy_slots": 1, "busy_wait_seconds": HEAVY_WAIT_SECONDS, "busy_max_waiters": HEAVY_MAX_WAITERS, "busy_retry_after_seconds": HEAVY_RETRY_AFTER_SECONDS},
         }
 
@@ -278,6 +279,17 @@ def install(m) -> None:
             change = ga.dimension_change(loaded.mesh, kept, metadata.frame, 1000.0 if metadata.status == "calibrated" else None)
             large = 0 in [analysis["_all_component_ids"].index(v) for v in plan["removed_component_ids"]] or plan["removed_face_share"] > 0.5
             return {"ok": True, "revision_id": revision["id"], "action": action, **plan, "requires_large_removal_confirmation": large, "dimension_change": change, "scale_status": metadata.status, "axis_frame": metadata.frame.describe(), "original_recoverable": True}
+        return guarded(work)
+
+    @app.get("/v1/projects/{project_id}/models/{model_name}/sampled-thickness")
+    def sampled_thickness(project_id: str, model_name: str, revision_id: str, auth=Depends(required)):
+        """Explicit, read-only diagnostic. No job, export, revision or inference is created."""
+        _, revision, path = resolve(auth, project_id, model_name, revision_id)
+
+        def work():
+            loaded, analysis, _ = analyse_path(path)
+            result = estimate_thickness(loaded.mesh.vertices, loaded.mesh.faces, analysis["summary"])
+            return {**result, "revision_id": revision["id"], "revision_seq": revision["seq"]}
         return guarded(work)
 
     @app.get("/v1/projects/{project_id}/models/{model_name}/quality-report")

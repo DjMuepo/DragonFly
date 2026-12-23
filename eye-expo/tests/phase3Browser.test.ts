@@ -129,6 +129,11 @@ class MockBackend {
         return json(this.analysis(name));
       }
       if (sub === 'quality-report') return json(this.qualityReport(name));
+      if (sub === 'sampled-thickness') {
+        const revision = this.revisions.find((r) => r.model_name === name);
+        if (!revision || revision.id !== query.revision_id) return json({ detail: { code: 'revision_stale', message: 'Revision changed.' } }, 409);
+        return json({ revision_id: revision.id, revision_seq: revision.seq, status: 'sampled', reason: null, sample_count: 128, accepted_count: 120, minimum_sampled_mm: 2, p10_sampled_mm: 2.5, median_sampled_mm: 4, limitation: 'Sampled estimate; not a printability guarantee.' });
+      }
       if (sub === 'components/preview.glb') {
         if (query.mode === 'result') {
           if (this.failNextResultPreview) { this.failNextResultPreview = false; return json({ detail: 'Preview intentionally failed.' }, 500); }
@@ -279,6 +284,8 @@ async function run() {
     assert((await byId(page, 'geometry-summary').innerText()).includes('3 connected part(s)'), 'analysis summary after retry');
     assert((await byId(page, 'geometry-dimensions').innerText()).includes('W 2.24 × D 0.7 × H 2.1'), 'labelled W×D×H dimensions shown');
     assert((await byId(page, 'geometry-axis-frame').innerText()).includes('Y-up'), 'axis frame shown');
+    await byId(page, 'precision-thickness-card').waitFor({ timeout: 10000 });
+    assert(!(await byId(page, 'precision-thickness-measure').isVisible()), 'uncalibrated mesh must not offer thickness measurement');
     pass('geometry analysis: 429 busy -> automatic retry -> results with labelled dimensions');
 
     // 4. Component highlighting in the real viewer (flagged = orange overlay, selection = yellow)
@@ -373,12 +380,25 @@ async function run() {
     await waitForCall(backend, (c) => c.path === '/v1/geometry/calibrate', 'calibrate POST');
     await page.waitForFunction(() => document.querySelector('[data-testid="editor-dimensions"]')?.textContent?.includes('H 100 mm'), undefined, { timeout: 15000 });
     assert((await byId(page, 'editor-axes').innerText()).includes('up direction (Y)'), 'editor explains the axis convention');
+    await byId(page, 'precision-thickness-measure').waitFor({ timeout: 15000 });
+    assert(!backend.calls.some((c) => c.path.endsWith('/sampled-thickness')), 'thickness measurement must be on demand');
+    const beforeThickness = await persistedState(page);
+    await byId(page, 'precision-thickness-measure').click();
+    const thicknessCall = await waitForCall(backend, (c) => c.path.endsWith('/sampled-thickness'), 'thickness GET');
+    assert(thicknessCall.method === 'GET' && thicknessCall.query.revision_id === 'r3', 'measurement is read-only and revision scoped');
+    await byId(page, 'precision-thickness-result').waitFor({ timeout: 15000 });
+    const thicknessText = await byId(page, 'precision-thickness-result').innerText();
+    assert(thicknessText.includes('2.000 mm') && thicknessText.includes('120/128') && thicknessText.includes('not a printability guarantee'), 'sample count, units and limitation visible');
+    const afterThickness = await persistedState(page);
+    assert(afterThickness.modelHistory.length === beforeThickness.modelHistory.length && afterThickness.modelHistoryIndex === beforeThickness.modelHistoryIndex, 'measurement does not change history');
+    pass('explicit thickness estimate is revision scoped and creates no edits');
     await byId(page, 'editor-prompt').fill('Make it 60 mm wide');
     await byId(page, 'editor-apply').click();
     const edit = await waitForCall(backend, (c) => c.path === '/v1/geometry/edit' && /60 mm wide/i.test(c.body?.prompt || ''), 'edit POST');
     assert(edit.body.model_url.includes('bottle-calibrated.glb') && edit.body.project_id === 'p1', 'edit targets the current calibrated revision');
     await page.waitForFunction(() => document.querySelector('[data-testid="editor-dimensions"]')?.textContent?.includes('W 60 ×'), undefined, { timeout: 15000 });
     assert((await byId(page, 'editor-dimensions').innerText()).includes('H 100 mm'), 'width edit must not change height');
+    await byId(page, 'precision-thickness-result').waitFor({ state: 'hidden', timeout: 10000 });
     await byId(page, 'editor-undo').click();
     await page.waitForFunction(() => document.querySelector('[data-testid="editor-dimensions"]')?.textContent?.includes('W 33.33 ×'), undefined, { timeout: 10000 });
     await byId(page, 'editor-redo').click();

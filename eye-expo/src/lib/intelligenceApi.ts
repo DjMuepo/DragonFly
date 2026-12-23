@@ -77,6 +77,21 @@ export async function fetchQualityReport(modelUrl: string, signal?: AbortSignal)
   return (await res.json()) as QualityReport;
 }
 
+export type SampledThickness = {
+  revision_id: string; revision_seq: number;
+  status: 'sampled' | 'not_measured'; reason: string | null;
+  sample_count: number; accepted_count: number;
+  minimum_sampled_mm: number | null; p10_sampled_mm: number | null; median_sampled_mm: number | null;
+  limitation: string;
+};
+
+/** Explicit measurement of one saved revision. Does not regenerate or edit the model. */
+export async function fetchSampledThickness(modelUrl: string, revisionId: string, signal?: AbortSignal): Promise<SampledThickness> {
+  const params = new URLSearchParams({ revision_id: revisionId });
+  const res = await parse(await fetch(`${modelPath(modelUrl)}/sampled-thickness?${params}`, { headers: authHeaders(), signal, cache: 'no-store' }));
+  return (await res.json()) as SampledThickness;
+}
+
 export type PreviewSelection = { highlight?: string[]; remove?: string[]; keep?: string[]; flagged?: boolean; mode?: 'overlay' | 'result' };
 
 /** Overlay: yellow = selected, red = pending removal, orange = flagged. Result: only what would remain after cleanup. Never persisted. */

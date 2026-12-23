@@ -6,6 +6,7 @@ import { GEOMETRY_PRIORITY, geometryQueue, isAbortError, type RetryInfo } from '
 import { VIEWER_PICK_EVENT, componentIdFromPick, type ViewerPickDetail } from '../lib/componentPick';
 import { revisionFromResult } from '../lib/revisionFromResult';
 import { useSnapStore } from '../lib/useSnapStore';
+import { PrecisionThicknessPanel } from './PrecisionThicknessPanel';
 
 type Props = { onPreview: (blob: Blob | null, status?: (state: PreviewViewerStatus) => void) => void };
 type PendingKind = 'remove' | 'keep' | 'recommended' | 'orient' | 'standardize';
@@ -406,11 +407,16 @@ export function GeometryPanel({ onPreview }: Props) {
                 {report ? (
                   <View testID="geometry-report">
                     <Text style={styles.text}>Reconstruction confidence: not measured. Photo checks are heuristics only.</Text>
-                    <Text style={styles.text}>Watertight is not the same as printable; wall thickness and dimensional fidelity are not measured.</Text>
+                    <Text style={styles.text}>Watertight is not the same as printable; the exact minimum wall thickness and dimensional fidelity are not verified.</Text>
                     {report.next_actions.map((a, i) => <Text key={i} style={styles.text}>→ {a}</Text>)}
                   </View>
                 ) : null}
               </View>
+              {projectId && modelUrl && revisionId && authToken ? (
+                <PrecisionThicknessPanel key={scopeKey} modelUrl={modelUrl} projectId={projectId}
+                  revisionId={revisionId} authToken={authToken} calibrated={analysis.summary.scale_status === 'calibrated'}
+                  componentCount={analysis.summary.component_count} disabled={busy || !!pending} />
+              ) : null}
               {pending ? (
                 <View style={styles.card} accessibilityRole="alert" testID="geometry-pending">
                   <Text style={styles.text}>{pending.text}</Text>
