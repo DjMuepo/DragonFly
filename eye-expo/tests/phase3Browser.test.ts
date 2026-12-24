@@ -132,7 +132,12 @@ class MockBackend {
       if (sub === 'sampled-thickness') {
         const revision = this.revisions.find((r) => r.model_name === name);
         if (!revision || revision.id !== query.revision_id) return json({ detail: { code: 'revision_stale', message: 'Revision changed.' } }, 409);
-        return json({ revision_id: revision.id, revision_seq: revision.seq, status: 'sampled', reason: null, sample_count: 128, accepted_count: 120, minimum_sampled_mm: 2, p10_sampled_mm: 2.5, median_sampled_mm: 4, limitation: 'Sampled estimate; not a printability guarantee.' });
+        return json({ revision_id: revision.id, revision_seq: revision.seq, status: 'sampled', reason: null, sample_count: 128, accepted_count: 120, minimum_sampled_mm: 2, p10_sampled_mm: 4, median_sampled_mm: 4, samples_mm: [...Array(10).fill(2), ...Array(110).fill(4)], limitation: 'Sampled estimate; not a printability guarantee.' });
+      }
+      if (sub === 'sampled-thickness-preview.glb') {
+        const revision = this.revisions.find((r) => r.model_name === name);
+        if (!revision || revision.id !== query.revision_id) return json({ detail: { code: 'revision_stale', message: 'Revision changed.' } }, 409);
+        return route.fulfill({ status: 200, contentType: 'model/gltf-binary', body: 'glTF-thin-samples' });
       }
       if (sub === 'components/preview.glb') {
         if (query.mode === 'result') {
@@ -217,6 +222,29 @@ async function installMocks(context: BrowserContext, backend: MockBackend) {
 
 const viewerSrc = (page: Page) => page.evaluate(() => document.querySelector('model-viewer')?.getAttribute('src') || null);
 const byId = (page: Page, id: string) => page.getByTestId(id);
+async function loadedViewerSrc(page: Page, previous: string | null = null): Promise<string> {
+  const handle = await page.waitForFunction((prev) => {
+    const viewer = document.querySelector('model-viewer') as any;
+    const src = viewer?.getAttribute('src');
+    return viewer?.loaded && src?.startsWith('blob:') && src !== prev ? src : false;
+  }, previous, { timeout: 15000 });
+  const src = await handle.jsonValue();
+  assert(typeof src === 'string', 'expected a loaded model viewer URL');
+  return src;
+}
+// A viewer loader may still start a local read after its old element is removed.
+// Model the late read deterministically instead of relying on a WebKit timing race.
+async function assertRetiredModelReadable(page: Page, source: string | null, prefix: string) {
+  assert(source?.startsWith('blob:'), 'expected a local viewer object URL');
+  const bytes = await page.evaluate(async (url) => {
+    try {
+      const res = await fetch(url!);
+      return res.ok ? await res.text() : '';
+    } catch { return ''; }
+  }, source);
+  assert(bytes.startsWith(prefix), 'retired viewer URL must remain readable briefly for pending model reads');
+}
+
 async function waitForCall(backend: MockBackend, predicate: (c: MockBackend['calls'][number]) => boolean, label: string, timeout = 15000) {
   const started = Date.now();
   while (Date.now() - started < timeout) {
@@ -270,7 +298,7 @@ async function run() {
     await page.waitForFunction(() => document.querySelector('model-viewer')?.getAttribute('src')?.startsWith('blob:'), undefined, { timeout: 20000 });
     state = await persistedState(page);
     assert(new URL(page.url()).pathname === '/snap/viewer' && state.projectId === 'p1', 'viewer refresh must keep route and project');
-    const baseSrc = await viewerSrc(page);
+    const baseSrc = await loadedViewerSrc(page);
     await noHorizontalOverflow(page, '/snap/viewer');
     pass('viewer refresh keeps route, session and model');
 
@@ -291,12 +319,13 @@ async function run() {
     // 4. Component highlighting in the real viewer (flagged = orange overlay, selection = yellow)
     await page.waitForFunction((prev) => { const s = document.querySelector('model-viewer')?.getAttribute('src'); return s && s.startsWith('blob:') && s !== prev; }, baseSrc, { timeout: 15000 });
     await waitForCall(backend, (c) => c.path.endsWith('components/preview.glb') && c.query.flagged === 'true', 'flagged overlay preview');
-    const flaggedSrc = await viewerSrc(page);
+    const flaggedSrc = await loadedViewerSrc(page, baseSrc);
     if (!(await byId(page, 'geometry-part-c_debris0001').isVisible())) await byId(page, 'geometry-parts-toggle').click();
     await byId(page, 'geometry-part-c_debris0001').click();
     await waitForCall(backend, (c) => c.path.endsWith('components/preview.glb') && c.query.highlight === 'c_debris0001', 'highlight preview for selected part');
     await page.waitForFunction((prev) => { const s = document.querySelector('model-viewer')?.getAttribute('src'); return s && s.startsWith('blob:') && s !== prev; }, flaggedSrc, { timeout: 15000 });
     assert((await byId(page, 'geometry-part-c_debris0001').innerText()).includes('☑'), 'part row reflects selection');
+    await assertRetiredModelReadable(page, flaggedSrc, 'glTF-preview-overlay-');
     pass('selected component is highlighted in the 3D viewer (overlay GLB swapped in)');
 
     // 5a. An HTTP failure must block confirmation. Retrying must also wait for the viewer load event.
@@ -389,6 +418,25 @@ async function run() {
     await byId(page, 'precision-thickness-result').waitFor({ timeout: 15000 });
     const thicknessText = await byId(page, 'precision-thickness-result').innerText();
     assert(thicknessText.includes('2.000 mm') && thicknessText.includes('120/128') && thicknessText.includes('not a printability guarantee'), 'sample count, units and limitation visible');
+    assert((await byId(page, 'thin-sample-count').innerText()).includes('10/120'), 'default 3 mm reports actual sample count');
+    await byId(page, 'thin-sample-threshold').fill('2');
+    assert((await byId(page, 'thin-sample-count').innerText()).includes('0/120'), 'threshold equality is excluded');
+    assert(!(await byId(page, 'thin-sample-preview').count()), 'no markers requested for zero hits');
+    await byId(page, 'thin-sample-threshold').fill('3');
+    const mainBeforeMarkers = await loadedViewerSrc(page);
+    await byId(page, 'thin-sample-preview').click();
+    const markerCall = await waitForCall(backend, (c) => c.path.endsWith('/sampled-thickness-preview.glb'), 'marker GET');
+    assert(markerCall.method === 'GET' && markerCall.query.revision_id === 'r3' && markerCall.query.threshold_mm === '3', 'markers scoped to measured revision and selected threshold');
+    await byId(page, 'thin-sample-viewer').waitFor({ timeout: 15000 });
+    await page.waitForFunction(() => (document.querySelector('[data-testid="thin-sample-viewer"] model-viewer') as any)?.loaded === true, undefined, { timeout: 15000 });
+    assert(await viewerSrc(page) === mainBeforeMarkers, 'diagnostic preview cannot replace main viewer');
+    const markerSrc = await byId(page, 'thin-sample-viewer').locator('model-viewer').getAttribute('src');
+    await byId(page, 'thin-sample-threshold').fill('5');
+    await byId(page, 'thin-sample-viewer').waitFor({ state: 'hidden', timeout: 10000 });
+    assert((await byId(page, 'thin-sample-count').innerText()).includes('120/120'), 'threshold change updates count and clears old markers');
+    await assertRetiredModelReadable(page, markerSrc, 'glTF-thin-samples');
+    assert(await viewerSrc(page) === mainBeforeMarkers, 'retired marker cannot replace main viewer');
+    pass('threshold markers are read-only and independent of the main viewer');
     const afterThickness = await persistedState(page);
     assert(afterThickness.modelHistory.length === beforeThickness.modelHistory.length && afterThickness.modelHistoryIndex === beforeThickness.modelHistoryIndex, 'measurement does not change history');
     pass('explicit thickness estimate is revision scoped and creates no edits');
@@ -399,6 +447,11 @@ async function run() {
     await page.waitForFunction(() => document.querySelector('[data-testid="editor-dimensions"]')?.textContent?.includes('W 60 ×'), undefined, { timeout: 15000 });
     assert((await byId(page, 'editor-dimensions').innerText()).includes('H 100 mm'), 'width edit must not change height');
     await byId(page, 'precision-thickness-result').waitFor({ state: 'hidden', timeout: 10000 });
+    await page.waitForFunction((prev) => {
+      const src = document.querySelector('model-viewer')?.getAttribute('src');
+      return src?.startsWith('blob:') && src !== prev;
+    }, mainBeforeMarkers, { timeout: 15000 });
+    await assertRetiredModelReadable(page, mainBeforeMarkers, 'glTF-bottle-calibrated.glb');
     await byId(page, 'editor-undo').click();
     await page.waitForFunction(() => document.querySelector('[data-testid="editor-dimensions"]')?.textContent?.includes('W 33.33 ×'), undefined, { timeout: 10000 });
     await byId(page, 'editor-redo').click();

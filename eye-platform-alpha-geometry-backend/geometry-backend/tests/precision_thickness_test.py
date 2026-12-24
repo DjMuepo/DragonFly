@@ -1,8 +1,9 @@
 """Offline analytic fixtures; run PYTHONPATH=. python tests/precision_thickness_test.py."""
+import io
 import unittest
 
 import numpy as np
-from app.precision_thickness import estimate_thickness, SAMPLE_COUNT
+from app.precision_thickness import estimate_thickness, thickness_preview, SAMPLE_COUNT
 
 
 def box(x, y, z):
@@ -22,6 +23,8 @@ class PrecisionThicknessTests(unittest.TestCase):
         r = estimate_thickness(v, f, summary())
         self.assertEqual(r["status"], "sampled")
         self.assertEqual(r["accepted_count"], SAMPLE_COUNT)
+        self.assertEqual(len(r["samples_mm"]), SAMPLE_COUNT)
+        np.testing.assert_allclose(r["samples_mm"], 20)
         for k in ("minimum_sampled_mm", "p10_sampled_mm", "median_sampled_mm"):
             self.assertAlmostEqual(r[k], 20, places=6)
         self.assertEqual(r, estimate_thickness(v, f, summary()))
@@ -80,6 +83,45 @@ class PrecisionThicknessTests(unittest.TestCase):
         r = estimate_thickness(triangles.reshape(-1,3), np.arange(triangles.size//3).reshape(-1,3), summary())
         self.assertEqual(r["status"], "sampled")
         self.assertAlmostEqual(r["minimum_sampled_mm"], 20, places=6)
+
+    def test_threshold_markers_and_glb(self):
+        import trimesh
+        v, f = box(.1, .08, .002)
+        original = (v.copy(), f.copy())
+        points = []
+        result = estimate_thickness(v, f, summary(), sample_points=points)
+        self.assertEqual(len(points), result["accepted_count"])
+        self.assertEqual([float(p[2]) for p in points], result["samples_mm"])
+        count = sum(value < 3 for value in result["samples_mm"])
+        self.assertGreater(count, 0)
+        self.assertLess(count, len(points))
+        preview_result, scene = thickness_preview(v, f, summary(), 3)
+        self.assertEqual(preview_result, result)
+        body = scene.geometry["Thickness diagnostic surface"]
+        marks = scene.geometry["Below-threshold sample markers"]
+        self.assertEqual(len(body.faces), len(f))
+        template = trimesh.creation.icosphere(subdivisions=1)
+        self.assertEqual(len(marks.faces), count * len(template.faces))
+        radius = .1 * .012
+        centers = [point + normal * radius * .5 for point, normal, distance in points if distance < 3]
+        actual = marks.vertices.reshape(count, len(template.vertices), 3).mean(axis=1)
+        np.testing.assert_allclose(actual, centers, atol=1e-10)
+        self.assertTrue(np.all(marks.visual.face_colors == [255, 42, 65, 255]))
+        loaded = trimesh.load(io.BytesIO(scene.export(file_type="glb")), file_type="glb", force="scene")
+        self.assertEqual(len(loaded.geometry), 2)
+        _, empty_scene = thickness_preview(v, f, summary(), 1)
+        self.assertEqual(len(empty_scene.geometry), 1)
+        np.testing.assert_array_equal(v, original[0])
+        np.testing.assert_array_equal(f, original[1])
+
+    def test_preview_invalid_input(self):
+        v, f = box(.02, .02, .02)
+        for threshold in (0, 101, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                thickness_preview(v, f, summary(), threshold)
+        result, scene = thickness_preview(v, f, summary(scale_status="unknown"), 3)
+        self.assertIsNone(scene)
+        self.assertEqual(result["samples_mm"], [])
 
     def test_no_mutation(self):
         v, f = box(.02,.02,.02)

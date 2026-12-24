@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 
 import numpy as np
 import trimesh
-from fastapi import BackgroundTasks, Depends, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi import BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
@@ -26,7 +26,7 @@ from . import geometry_analysis as ga
 from . import image_intelligence as ii
 from . import orientation as ori
 from .mesh_editing import validate_for_print
-from .precision_thickness import estimate_thickness
+from .precision_thickness import estimate_thickness, thickness_preview, MIN_THRESHOLD_MM, MAX_THRESHOLD_MM
 from .mesh_factory import infer_preset, slugify
 from .physical_units import load_scale_metadata, save_scale_metadata, write_stl
 from .projects import ProjectError
@@ -165,7 +165,7 @@ def install(m) -> None:
             "provider": caps,
             "multi_view_inference": caps["multi_view_inference"],
             "note": "The reconstruction provider reads exactly one photo. Extra photos help you pick the best view but do not change the reconstruction." if not caps["multi_view_inference"] else "",
-            "features": ["photo_check", "isolation_preview", "confirmed_crop", "geometry_analysis", "component_cleanup", "cleanup_plan", "orientation", "quality_report", "axis_frame", "busy_retry_after", "component_pick_overlay", "conservative_isolation_v2", "sampled_thickness_v1"],
+            "features": ["photo_check", "isolation_preview", "confirmed_crop", "geometry_analysis", "component_cleanup", "cleanup_plan", "orientation", "quality_report", "axis_frame", "busy_retry_after", "component_pick_overlay", "conservative_isolation_v2", "sampled_thickness_v1", "thin_sample_preview_v1"],
             "concurrency": {"heavy_slots": 1, "busy_wait_seconds": HEAVY_WAIT_SECONDS, "busy_max_waiters": HEAVY_MAX_WAITERS, "busy_retry_after_seconds": HEAVY_RETRY_AFTER_SECONDS},
         }
 
@@ -282,7 +282,7 @@ def install(m) -> None:
         return guarded(work)
 
     @app.get("/v1/projects/{project_id}/models/{model_name}/sampled-thickness")
-    def sampled_thickness(project_id: str, model_name: str, revision_id: str, auth=Depends(required)):
+    def sampled_thickness(project_id: str, model_name: str, revision_id: str = Query(..., min_length=1), auth=Depends(required)):
         """Explicit, read-only diagnostic. No job, export, revision or inference is created."""
         _, revision, path = resolve(auth, project_id, model_name, revision_id)
 
@@ -290,6 +290,21 @@ def install(m) -> None:
             loaded, analysis, _ = analyse_path(path)
             result = estimate_thickness(loaded.mesh.vertices, loaded.mesh.faces, analysis["summary"])
             return {**result, "revision_id": revision["id"], "revision_seq": revision["seq"]}
+        return guarded(work)
+
+    @app.get("/v1/projects/{project_id}/models/{model_name}/sampled-thickness-preview.glb")
+    def sampled_thickness_preview(project_id: str, model_name: str, revision_id: str = Query(..., min_length=1),
+                                  threshold_mm: float = Query(..., ge=MIN_THRESHOLD_MM, le=MAX_THRESHOLD_MM),
+                                  auth=Depends(required)):
+        """Read-only independent diagnostic GLB. Only actual below-threshold sample origins are marked."""
+        _, _, path = resolve(auth, project_id, model_name, revision_id)
+
+        def work():
+            loaded, analysis, _ = analyse_path(path)
+            result, scene = thickness_preview(loaded.mesh.vertices, loaded.mesh.faces, analysis["summary"], threshold_mm)
+            if scene is None:
+                _fail(422, "thickness_not_measured", result["reason"])
+            return Response(scene.export(file_type="glb"), media_type="model/gltf-binary", headers={"Cache-Control": "no-store"})
         return guarded(work)
 
     @app.get("/v1/projects/{project_id}/models/{model_name}/quality-report")

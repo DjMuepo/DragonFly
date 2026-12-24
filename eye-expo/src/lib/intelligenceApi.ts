@@ -83,6 +83,7 @@ export type SampledThickness = {
   sample_count: number; accepted_count: number;
   minimum_sampled_mm: number | null; p10_sampled_mm: number | null; median_sampled_mm: number | null;
   limitation: string;
+  samples_mm?: number[];
 };
 
 /** Explicit measurement of one saved revision. Does not regenerate or edit the model. */
@@ -90,6 +91,13 @@ export async function fetchSampledThickness(modelUrl: string, revisionId: string
   const params = new URLSearchParams({ revision_id: revisionId });
   const res = await parse(await fetch(`${modelPath(modelUrl)}/sampled-thickness?${params}`, { headers: authHeaders(), signal, cache: 'no-store' }));
   return (await res.json()) as SampledThickness;
+}
+
+/** Read-only sample markers in an independent diagnostic scene. */
+export async function fetchThicknessPreview(modelUrl: string, revisionId: string, thresholdMm: number, signal?: AbortSignal): Promise<Blob> {
+  const params = new URLSearchParams({ revision_id: revisionId, threshold_mm: String(thresholdMm) });
+  const res = await parse(await fetch(`${modelPath(modelUrl)}/sampled-thickness-preview.glb?${params}`, { headers: authHeaders(), signal, cache: 'no-store' }));
+  return res.blob();
 }
 
 export type PreviewSelection = { highlight?: string[]; remove?: string[]; keep?: string[]; flagged?: boolean; mode?: 'overlay' | 'result' };

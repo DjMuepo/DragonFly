@@ -269,6 +269,16 @@ assert r.status_code == 200, r.text
 measured = r.json()
 assert measured["status"] == "sampled" and abs(measured["minimum_sampled_mm"] - 20) < 0.001, measured
 assert measured["revision_id"] == calibrated["revision_id"]
+assert len(measured["samples_mm"]) == measured["accepted_count"] == 128
+P = T + "-preview.glb"
+params = {"revision_id": calibrated["revision_id"], "threshold_mm": 21}
+assert client.get(P, params=params).status_code == 401
+assert client.get(P, headers=H, params={**params, "revision_id": "wrong"}).status_code == 409
+assert client.get(P, headers=H, params={**params, "revision_id": ""}).status_code == 422
+assert client.get(P, headers=H, params={**params, "threshold_mm": 0}).status_code == 422
+r = client.get(P, headers=H, params=params)
+assert r.status_code == 200 and r.content[:4] == b"glTF", r.status_code
+assert r.headers["Cache-Control"] == "no-store"
 after = client.get(f"/v1/projects/{box_project}", headers=H).json()["project"]
 assert (before["revision_count"], before["cursor_index"]) == (after["revision_count"], after["cursor_index"])
 assert len(PROVIDER_CALLS) == before_calls and ir.HEAVY._value == 1
@@ -276,5 +286,6 @@ assert len(PROVIDER_CALLS) == before_calls and ir.HEAVY._value == 1
 other = client.post("/v1/auth/signup", json={"email":"thickness-other@example.com", "password":"correct horse battery", "name":"other"}).json()["token"]
 r = client.get(T, headers=auth(other), params={"revision_id":calibrated["revision_id"]})
 assert r.status_code in (403, 404), r.text
-print("sampled thickness: calibrated 20 mm cube, stale/unauthorized requests refused, no new revision or paid calls")
+assert client.get(P, headers=auth(other), params=params).status_code in (403, 404)
+print("sampled thickness and threshold markers: calibrated 20 mm cube, stale/unauthorized requests refused, no new revision or paid calls")
 print("geometry_concurrency_test OK")

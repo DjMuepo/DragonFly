@@ -9,6 +9,7 @@ import { fetchProjectArtifact, isProjectArtifact, openArtifact } from '../../src
 import { dispatchViewerPick, isTap, pickFromViewer } from '../../src/lib/componentPick';
 import { getProject } from '../../src/lib/projectsApi';
 import type { PreviewViewerStatus } from '../../src/lib/cleanupSafety';
+import { releaseViewerObjectUrl } from '../../src/lib/viewerObjectUrl';
 
 function WebGlbViewer({ url, token, overrideSource, onPreviewStatus }: { url: string; token?: string; overrideSource?: string; onPreviewStatus: (source: string, state: PreviewViewerStatus) => void }) {
   const viewerRef = useRef<any>(null);
@@ -45,7 +46,7 @@ function WebGlbViewer({ url, token, overrideSource, onPreviewStatus }: { url: st
       .catch((error: any) => { if (!cancelled) setStatus(error?.message || 'Could not open this private model.'); });
     return () => {
       cancelled = true;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      if (objectUrl) releaseViewerObjectUrl(objectUrl);
     };
   }, [url, token]);
 
@@ -136,7 +137,7 @@ export default function ViewerScreen() {
   const setPreviewBlob = useCallback((blob: Blob | null, status?: (state: PreviewViewerStatus) => void) => {
     const previous = previewRef.current;
     previewRef.current = null;
-    if (previous) URL.revokeObjectURL(previous.url);
+    if (previous) releaseViewerObjectUrl(previous.url);
     if (!blob) { setPreview(null); return; }
     if (Platform.OS !== 'web' || typeof URL.createObjectURL !== 'function') { setPreview(null); status?.('error'); return; }
     const state = useSnapStore.getState();
@@ -158,7 +159,7 @@ export default function ViewerScreen() {
     if (previewRef.current && previewRef.current.scopeKey !== previewScope) setPreviewBlob(null);
   }, [previewScope, setPreviewBlob]);
   useEffect(() => () => {
-    if (previewRef.current) URL.revokeObjectURL(previewRef.current.url);
+    if (previewRef.current) releaseViewerObjectUrl(previewRef.current.url);
     previewRef.current = null;
   }, []);
   const previewUrl = preview?.scopeKey === previewScope ? preview.url : undefined;
