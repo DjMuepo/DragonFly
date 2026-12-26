@@ -100,6 +100,20 @@ export async function fetchThicknessPreview(modelUrl: string, revisionId: string
   return res.blob();
 }
 
+export type SampleInspection = {
+  status: 'preview' | 'not_available'; reason: string | null;
+  revision_id: string; sample_index: number; sample_mm: number; mode: 'trace' | 'smooth';
+  preview_glb_base64: string | null; radius_mm?: number; moved_vertices?: number;
+  max_displacement_mm?: number; roughness_before_mm?: number; roughness_after_mm?: number; limitation?: string;
+};
+
+/** Trace one accepted sample, or trial a local smoothing candidate. No edit job. */
+export async function fetchSampleInspection(modelUrl: string, revisionId: string, sampleIndex: number, mode: 'trace' | 'smooth', signal?: AbortSignal): Promise<SampleInspection> {
+  const params = new URLSearchParams({ revision_id: revisionId, sample_index: String(sampleIndex), mode });
+  const res = await parse(await fetch(`${modelPath(modelUrl)}/sample-inspection?${params}`, { headers: authHeaders(), signal, cache: 'no-store' }));
+  return (await res.json()) as SampleInspection;
+}
+
 export type PreviewSelection = { highlight?: string[]; remove?: string[]; keep?: string[]; flagged?: boolean; mode?: 'overlay' | 'result' };
 
 /** Overlay: yellow = selected, red = pending removal, orange = flagged. Result: only what would remain after cleanup. Never persisted. */

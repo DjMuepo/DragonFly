@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
-import { fetchSampledThickness, fetchThicknessPreview, type SampledThickness } from '../lib/intelligenceApi';
+import { fetchSampledThickness, fetchThicknessPreview, fetchSampleInspection, type SampledThickness, type SampleInspection } from '../lib/intelligenceApi';
 import { geometryQueue, GEOMETRY_PRIORITY, isAbortError } from '../lib/geometryQueue';
 import { useSnapStore } from '../lib/useSnapStore';
 import { releaseViewerObjectUrl } from '../lib/viewerObjectUrl';
@@ -16,9 +16,9 @@ function displayMm(value: number | null): string {
 }
 
 // Independent viewer: it cannot replace the editable model or cleanup overlay.
-function SampleMarkerViewer({ blob }: { blob: Blob }) {
+function SampleMarkerViewer({ blob, testID = "thin-sample-viewer", alt = "Diagnostic mesh with red below-threshold sample markers" }: { blob: Blob; testID?: string; alt?: string }) {
   const ref = useRef<any>(null);
-  const [status, setStatus] = useState('Loading marked samples…');
+  const [status, setStatus] = useState('Loading diagnostic preview…');
   useEffect(() => {
     const viewer = ref.current;
     if (!viewer) return;
@@ -31,7 +31,7 @@ function SampleMarkerViewer({ blob }: { blob: Blob }) {
       setStatus(message);
     };
     const loaded = () => finish('');
-    const failed = () => finish('Marked preview unavailable. Hide it and try again.');
+    const failed = () => finish('Diagnostic preview unavailable. Hide it and try again.');
     viewer.addEventListener('load', loaded);
     viewer.addEventListener('error', failed);
     customElements.whenDefined('model-viewer').then(() => {
@@ -46,9 +46,9 @@ function SampleMarkerViewer({ blob }: { blob: Blob }) {
       releaseViewerObjectUrl(url);
     };
   }, [blob]);
-  return <View testID="thin-sample-viewer">
+  return <View testID={testID}>
     <View style={styles.preview}>
-      {React.createElement('model-viewer', { ref, 'camera-controls': true, loading: 'eager', exposure: '1.1', style: { width: '100%', height: '100%', touchAction: 'pan-y' }, alt: 'Diagnostic mesh with red below-threshold sample markers' } as any)}
+      {React.createElement('model-viewer', { ref, 'camera-controls': true, loading: 'eager', exposure: '1.1', style: { width: '100%', height: '100%', touchAction: 'pan-y' }, alt } as any)}
     </View>
     {status ? <Text style={styles.text}>{status}</Text> : null}
   </View>;
@@ -65,10 +65,13 @@ export function PrecisionThicknessPanel(props: Props) {
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const previewRequest = useRef<AbortController | null>(null);
+  const [selectedRank, setSelectedRank] = useState(0);
+  const [inspection, setInspection] = useState<SampleInspection | null>(null);
+  const [inspectionBlob, setInspectionBlob] = useState<Blob | null>(null);
   const clearPreview = () => {
     previewRequest.current?.abort();
     previewRequest.current = null;
-    setPreview(null); setPreviewLoading(false); setPreviewError(null);
+    setPreview(null); setInspection(null); setInspectionBlob(null); setPreviewLoading(false); setPreviewError(null);
   };
   const scopeMatches = () => {
     const state = useSnapStore.getState();
@@ -82,23 +85,63 @@ export function PrecisionThicknessPanel(props: Props) {
         next.modelHistory[next.modelHistoryIndex]?.revisionId !== previous.modelHistory[previous.modelHistoryIndex]?.revisionId) {
         request.current?.abort();
         request.current = null;
-        setResult(null); setLoading(false); setError(null); clearPreview();
+        setResult(null); setLoading(false); setError(null); clearPreview(); setSelectedRank(0);
       }
     });
     return () => { unsubscribe(); request.current?.abort(); request.current = null; previewRequest.current?.abort(); previewRequest.current = null; };
   }, []);
   const eligible = calibrated && componentCount === 1;
   useEffect(() => {
-    if (disabled || !eligible) clearPreview();
+    if (disabled || !eligible) { clearPreview(); setSelectedRank(0); }
   }, [disabled, eligible]);
   const thresholdMm = Number(threshold);
   const validThreshold = /^\d+(\.\d*)?$/.test(threshold.trim()) && Number.isFinite(thresholdMm) && thresholdMm >= 0.1 && thresholdMm <= 100;
   const samples = result?.status === 'sampled' && Array.isArray(result.samples_mm) &&
     result.samples_mm.length === result.accepted_count && result.samples_mm.every((n) => Number.isFinite(n) && n > 0) ? result.samples_mm : null;
-  const below = samples && validThreshold ? samples.filter((n) => n < thresholdMm).length : null;
+  const ranked = samples && validThreshold ? samples.map((mm, index) => ({ mm, index }))
+    .filter((item) => item.mm < thresholdMm).sort((a, b) => a.mm - b.mm || a.index - b.index) : [];
+  const below = samples && validThreshold ? ranked.length : null;
+  const rank = Math.min(selectedRank, Math.max(0, ranked.length - 1));
+  const selected = ranked[rank];
+
+  const inspect = async (mode: 'trace' | 'smooth') => {
+    if (Platform.OS !== 'web' || !selected || disabled || !eligible || previewRequest.current || !scopeMatches()) return;
+    clearPreview();
+    const controller = new AbortController();
+    previewRequest.current = controller;
+    setPreviewLoading(true);
+    const current = () => previewRequest.current === controller && !controller.signal.aborted && scopeMatches();
+    try {
+      const data = await geometryQueue.enqueue({
+        key: `local-inspection:${projectId}:${revisionId}:${selected.index}:${mode}`, lane: 'thickness',
+        priority: GEOMETRY_PRIORITY.report, signal: controller.signal,
+        run: (signal) => fetchSampleInspection(modelUrl, revisionId, selected.index, mode, signal),
+      });
+      if (!current()) return;
+      if (data.revision_id !== revisionId || data.sample_index !== selected.index || data.mode !== mode ||
+          !Number.isFinite(data.sample_mm) || Math.abs(data.sample_mm - selected.mm) > 0.0001) {
+        throw new Error('This preview does not match the selected measurement. Measure again.');
+      }
+      let blob: Blob | null = null;
+      if (data.status === 'preview') {
+        if (!data.preview_glb_base64 || data.preview_glb_base64.length > 16_000_000) throw new Error('The diagnostic preview was missing or too large.');
+        const raw = atob(data.preview_glb_base64);
+        if (raw.slice(0, 4) !== 'glTF') throw new Error('Invalid diagnostic model.');
+        const bytes = new Uint8Array(raw.length);
+        for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+        blob = new Blob([bytes], { type: 'model/gltf-binary' });
+      } else if (data.status !== 'not_available') throw new Error('Invalid inspection result.');
+      setInspection(data); setInspectionBlob(blob);
+    } catch (e) {
+      if (current() && !isAbortError(e)) setPreviewError(e instanceof Error ? e.message : 'Sample inspection could not be loaded.');
+    } finally {
+      if (current()) { previewRequest.current = null; setPreviewLoading(false); }
+    }
+  };
 
   const showPreview = async () => {
     if (Platform.OS !== 'web' || disabled || !eligible || !validThreshold || !below || previewRequest.current || !scopeMatches()) return;
+    clearPreview();
     const controller = new AbortController();
     previewRequest.current = controller;
     setPreview(null); setPreviewLoading(true); setPreviewError(null);
@@ -121,7 +164,7 @@ export function PrecisionThicknessPanel(props: Props) {
     if (request.current || !eligible || disabled || !scopeMatches()) return;
     const controller = new AbortController();
     request.current = controller;
-    clearPreview();
+    clearPreview(); setSelectedRank(0);
     setResult(null); setError(null); setLoading(true);
     const current = () => request.current === controller && !controller.signal.aborted && scopeMatches();
     try {
@@ -162,7 +205,7 @@ export function PrecisionThicknessPanel(props: Props) {
         {result.status === 'sampled' && samples ? <View style={styles.thresholdCard}>
           <Text style={styles.title}>Thin sample check</Text>
           <Text style={styles.text}>Choose a comparison threshold (mm). It is not a recommended print setting.</Text>
-          <TextInput style={styles.input} value={threshold} onChangeText={(value) => { clearPreview(); setThreshold(value); }}
+          <TextInput style={styles.input} value={threshold} onChangeText={(value) => { clearPreview(); setSelectedRank(0); setThreshold(value); }}
             keyboardType="decimal-pad" accessibilityLabel="Thin sample threshold in millimetres" testID="thin-sample-threshold" editable={!disabled} />
           {!validThreshold ? <Text style={styles.warn}>Enter 0.1–100 mm.</Text> : <>
             <Text style={styles.value} testID="thin-sample-count">{below}/{samples.length} valid samples below {thresholdMm} mm</Text>
@@ -173,6 +216,36 @@ export function PrecisionThicknessPanel(props: Props) {
             accessibilityRole="button" onPress={() => preview ? clearPreview() : void showPreview()} testID="thin-sample-preview">
             <Text style={styles.buttonText}>{previewLoading ? 'Preparing markers…' : preview ? 'Hide marked samples' : 'Show marked samples'}</Text>
           </Pressable> : null}
+          {Platform.OS === 'web' && selected && !disabled && eligible ? <View style={styles.thresholdCard}>
+            <Text style={styles.title}>Inspect a thin sample</Text>
+            <Text style={styles.text}>Start with the smallest reading, then check each location. The trace is one measured chord, not the surrounding wall thickness.</Text>
+            <Text style={styles.value} testID="local-sample-selection">Sample {rank + 1} of {ranked.length} · {displayMm(selected.mm)}</Text>
+            <View style={styles.row}>
+              <Pressable style={[styles.button, styles.half, rank === 0 && styles.disabled]} accessibilityRole="button" disabled={rank === 0} onPress={() => { clearPreview(); setSelectedRank(rank - 1); }} testID="local-sample-prev"><Text style={styles.buttonText}>Previous</Text></Pressable>
+              <Pressable style={[styles.button, styles.half, rank === ranked.length - 1 && styles.disabled]} accessibilityRole="button" disabled={rank === ranked.length - 1} onPress={() => { clearPreview(); setSelectedRank(rank + 1); }} testID="local-sample-next"><Text style={styles.buttonText}>Next</Text></Pressable>
+            </View>
+            <Pressable style={[styles.button, previewLoading && styles.disabled]} accessibilityRole="button" disabled={previewLoading} onPress={() => void inspect('trace')} testID="local-sample-trace">
+              <Text style={styles.buttonText}>Trace selected sample</Text>
+            </Pressable>
+            <Text style={styles.text}>Try smoothing only if the nearby surface looks rough. This does not thicken walls or repair the selected thin point.</Text>
+            <Pressable style={[styles.button, previewLoading && styles.disabled]} accessibilityRole="button" disabled={previewLoading} onPress={() => void inspect('smooth')} testID="local-sample-smooth">
+              <Text style={styles.buttonText}>Preview local smoothing (experimental)</Text>
+            </Pressable>
+            {previewLoading ? <Text style={styles.text}>Preparing diagnostic preview…</Text> : null}
+            {inspection ? <View testID="local-inspection-result">
+              {inspection.mode === 'trace' ? <Text style={styles.text}>Red: sample start. Cyan: opposing hit. Gold: measured chord. The translucent context and marker widths are illustrative; rotate to inspect.</Text> : <>
+                {inspection.status === 'preview' ? <>
+                  <Text style={styles.value}>Local trial · {inspection.moved_vertices} moved vertices</Text>
+                  <Text style={styles.text}>Neighborhood: {inspection.radius_mm} mm · Maximum movement: {displayMm(inspection.max_displacement_mm ?? null)}</Text>
+                  <Text style={styles.text}>Mean normal-offset roughness proxy: {displayMm(inspection.roughness_before_mm ?? null)} → {displayMm(inspection.roughness_after_mm ?? null)}</Text>
+                  <Text style={styles.text}>Cyan marks faces touching moved vertices; compare with the original viewer. This is not a measured thickness improvement.</Text>
+                </> : <Text style={styles.warn}>{inspection.reason || 'No candidate available.'}</Text>}
+                <Text style={styles.warn}>{inspection.limitation || 'Experimental preview only. No edit is applied.'}</Text>
+              </>}
+              {inspectionBlob ? <SampleMarkerViewer key={`${selected.index}:${inspection.mode}`} blob={inspectionBlob} testID="local-inspection-viewer" alt={inspection.mode === 'trace' ? 'Measured sample chord and endpoints' : 'Experimental smoothing candidate with cyan changed faces'} /> : null}
+              <Pressable style={styles.button} accessibilityRole="button" onPress={clearPreview} testID="local-inspection-hide"><Text style={styles.buttonText}>Hide inspection</Text></Pressable>
+            </View> : null}
+          </View> : null}
           {previewError ? <Text style={styles.warn}>{previewError}</Text> : null}
           {preview && !disabled && eligible ? <>
             <Text style={styles.text}>Red markers show actual below-threshold sample locations. Marker size is illustrative. This preview does not edit your model.</Text>
@@ -196,5 +269,6 @@ const styles = StyleSheet.create({
   thresholdCard: { borderTopWidth: 1, borderTopColor: '#394666', marginTop: 12, paddingTop: 12 },
   input: { backgroundColor: '#121a30', borderColor: '#435578', borderWidth: 1, borderRadius: 8, color: '#fff', minHeight: 44, padding: 10, marginTop: 8, fontSize: 16 },
   preview: { height: 270, backgroundColor: '#121a30', borderRadius: 8, overflow: 'hidden', marginTop: 8 },
+  half: { flex: 1 },
   row: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 6 },
 });

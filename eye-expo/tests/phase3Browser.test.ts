@@ -139,6 +139,18 @@ class MockBackend {
         if (!revision || revision.id !== query.revision_id) return json({ detail: { code: 'revision_stale', message: 'Revision changed.' } }, 409);
         return route.fulfill({ status: 200, contentType: 'model/gltf-binary', body: 'glTF-thin-samples' });
       }
+      if (sub === 'sample-inspection') {
+        const revision = this.revisions.find((r) => r.model_name === name);
+        if (!revision || revision.id !== query.revision_id) return json({ detail: { code: 'revision_stale', message: 'Revision changed.' } }, 409);
+        const index = Number(query.sample_index);
+        const mode = query.mode;
+        const candidate = mode !== 'smooth' || index === 0;
+        return json({ revision_id: revision.id, sample_index: index, sample_mm: index < 10 ? 2 : 4, mode,
+          status: candidate ? 'preview' : 'not_available', reason: candidate ? null : 'Sharp edge protected.',
+          preview_glb_base64: candidate ? Buffer.from('glTF-local-' + mode).toString('base64') : null,
+          radius_mm: 5, moved_vertices: 8, max_displacement_mm: .1, roughness_before_mm: .08, roughness_after_mm: .06,
+          limitation: 'Experimental preview only. No saved model is changed.' });
+      }
       if (sub === 'components/preview.glb') {
         if (query.mode === 'result') {
           if (this.failNextResultPreview) { this.failNextResultPreview = false; return json({ detail: 'Preview intentionally failed.' }, 500); }
@@ -437,6 +449,31 @@ async function run() {
     await assertRetiredModelReadable(page, markerSrc, 'glTF-thin-samples');
     assert(await viewerSrc(page) === mainBeforeMarkers, 'retired marker cannot replace main viewer');
     pass('threshold markers are read-only and independent of the main viewer');
+    await byId(page, 'thin-sample-threshold').fill('3');
+    assert((await byId(page, 'local-sample-selection').innerText()).includes('Sample 1 of 10'), 'sample list sorted and scoped to threshold');
+    await byId(page, 'local-sample-trace').click();
+    const traceCall = await waitForCall(backend, (c) => c.path.endsWith('/sample-inspection') && c.query.mode === 'trace', 'local trace GET');
+    assert(traceCall.method === 'GET' && traceCall.query.revision_id === 'r3' && traceCall.query.sample_index === '0', 'trace scoped to accepted index and revision');
+    await byId(page, 'local-inspection-viewer').waitFor({ timeout: 15000 });
+    await page.waitForFunction(() => (document.querySelector('[data-testid="local-inspection-viewer"] model-viewer') as any)?.loaded === true);
+    assert(await viewerSrc(page) === mainBeforeMarkers, 'trace cannot replace editable model');
+    const traceSrc = await byId(page, 'local-inspection-viewer').locator('model-viewer').getAttribute('src');
+    await byId(page, 'local-sample-smooth').click();
+    await waitForCall(backend, (c) => c.path.endsWith('/sample-inspection') && c.query.mode === 'smooth', 'smoothing GET');
+    await waitForText(page, '8 moved vertices');
+    await page.waitForFunction(() => (document.querySelector('[data-testid="local-inspection-viewer"] model-viewer') as any)?.loaded === true);
+    await assertRetiredModelReadable(page, traceSrc, 'glTF-local-trace');
+    await byId(page, 'local-sample-next').click();
+    await byId(page, 'local-inspection-viewer').waitFor({ state: 'hidden' });
+    assert((await byId(page, 'local-sample-selection').innerText()).includes('Sample 2 of 10'), 'next sample clears old diagnostic');
+    await byId(page, 'local-sample-smooth').click();
+    await waitForText(page, 'Sharp edge protected.');
+    assert(!(await byId(page, 'local-inspection-viewer').count()), 'refused trial never displays candidate');
+    await byId(page, 'thin-sample-threshold').fill('2');
+    await byId(page, 'local-inspection-result').waitFor({ state: 'hidden' });
+    assert(!(await byId(page, 'local-sample-trace').count()), 'zero hits clears inspection');
+    assert(await viewerSrc(page) === mainBeforeMarkers, 'inspection never replaces saved model');
+    pass('local chord and smoothing trials are revision scoped, read-only and clear on selection/threshold changes');
     const afterThickness = await persistedState(page);
     assert(afterThickness.modelHistory.length === beforeThickness.modelHistory.length && afterThickness.modelHistoryIndex === beforeThickness.modelHistoryIndex, 'measurement does not change history');
     pass('explicit thickness estimate is revision scoped and creates no edits');

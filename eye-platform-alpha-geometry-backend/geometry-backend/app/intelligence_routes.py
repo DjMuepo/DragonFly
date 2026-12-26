@@ -27,6 +27,7 @@ from . import image_intelligence as ii
 from . import orientation as ori
 from .mesh_editing import validate_for_print
 from .precision_thickness import estimate_thickness, thickness_preview, MIN_THRESHOLD_MM, MAX_THRESHOLD_MM
+from .local_inspection import selected_sample, inspection_scene, smoothing_trial
 from .mesh_factory import infer_preset, slugify
 from .physical_units import load_scale_metadata, save_scale_metadata, write_stl
 from .projects import ProjectError
@@ -306,6 +307,30 @@ def install(m) -> None:
                 _fail(422, "thickness_not_measured", result["reason"])
             return Response(scene.export(file_type="glb"), media_type="model/gltf-binary", headers={"Cache-Control": "no-store"})
         return guarded(work)
+
+    @app.get("/v1/projects/{project_id}/models/{model_name}/sample-inspection")
+    def sample_inspection(project_id: str, model_name: str, revision_id: str = Query(..., min_length=1),
+                          sample_index: int = Query(..., ge=0, lt=128),
+                          mode: str = Query("trace", pattern="^(trace|smooth)$"), auth=Depends(required)):
+        """Disposable chord or local surface trial. No write or inference."""
+        _, revision, path = resolve(auth, project_id, model_name, revision_id)
+
+        def work():
+            loaded, analysis, _ = analyse_path(path)
+            v, f = loaded.mesh.vertices, loaded.mesh.faces
+            try:
+                point, normal, distance, face_index = selected_sample(v, f, analysis["summary"], sample_index)
+            except ValueError as error:
+                _fail(422, "sample_unavailable", str(error))
+            if mode == "trace":
+                metrics = {"status": "preview", "reason": None}
+                scene = inspection_scene(v, f, point, normal, distance)
+            else:
+                metrics, scene = smoothing_trial(v, f, point, face_index, distance)
+            return {**metrics, "revision_id": revision["id"], "sample_index": sample_index,
+                    "mode": mode, "sample_mm": float(distance),
+                    "preview_glb_base64": base64.b64encode(scene.export(file_type="glb")).decode("ascii") if scene is not None else None}
+        return Response(json.dumps(guarded(work)), media_type="application/json", headers={"Cache-Control": "no-store"})
 
     @app.get("/v1/projects/{project_id}/models/{model_name}/quality-report")
     def quality_report(project_id: str, model_name: str, auth=Depends(required)):

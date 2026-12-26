@@ -279,6 +279,24 @@ assert client.get(P, headers=H, params={**params, "threshold_mm": 0}).status_cod
 r = client.get(P, headers=H, params=params)
 assert r.status_code == 200 and r.content[:4] == b"glTF", r.status_code
 assert r.headers["Cache-Control"] == "no-store"
+# Selected chord and protected box smoothing preview are read-only.
+I = T.removesuffix("/sampled-thickness") + "/sample-inspection"
+ip = {"revision_id": calibrated["revision_id"], "sample_index": 0, "mode": "trace"}
+assert client.get(I, params=ip).status_code == 401
+assert client.get(I, headers=H, params={**ip, "revision_id": "wrong"}).status_code == 409
+assert client.get(I, headers=H, params={**ip, "sample_index": 128}).status_code == 422
+assert client.get(I, headers=H, params={**ip, "mode": "edit"}).status_code == 422
+r = client.get(I, headers=H, params=ip)
+assert r.status_code == 200, r.text
+assert r.headers["Cache-Control"] == "no-store"
+trace = r.json()
+assert trace["sample_index"] == 0 and trace["revision_id"] == calibrated["revision_id"]
+assert abs(trace["sample_mm"] - 20) < 0.001
+import base64
+assert base64.b64decode(trace["preview_glb_base64"]).startswith(b"glTF")
+r = client.get(I, headers=H, params={**ip, "mode": "smooth"})
+assert r.status_code == 200 and r.json()["status"] == "not_available", r.text
+assert r.json()["preview_glb_base64"] is None
 after = client.get(f"/v1/projects/{box_project}", headers=H).json()["project"]
 assert (before["revision_count"], before["cursor_index"]) == (after["revision_count"], after["cursor_index"])
 assert len(PROVIDER_CALLS) == before_calls and ir.HEAVY._value == 1
@@ -287,5 +305,7 @@ other = client.post("/v1/auth/signup", json={"email":"thickness-other@example.co
 r = client.get(T, headers=auth(other), params={"revision_id":calibrated["revision_id"]})
 assert r.status_code in (403, 404), r.text
 assert client.get(P, headers=auth(other), params=params).status_code in (403, 404)
+assert client.get(I, headers=auth(other), params=ip).status_code in (403, 404)
 print("sampled thickness and threshold markers: calibrated 20 mm cube, stale/unauthorized requests refused, no new revision or paid calls")
+print("local inspection: trace and protected cube refusal, no edits/paid calls, stale and unauthorized refused")
 print("geometry_concurrency_test OK")

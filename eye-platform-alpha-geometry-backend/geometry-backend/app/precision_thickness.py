@@ -28,7 +28,7 @@ def unavailable(reason: str, sampled: int = 0, accepted: int = 0) -> dict:
     }
 
 
-def estimate_thickness(vertices, faces, summary: dict, *, sample_points: list | None = None) -> dict:
+def estimate_thickness(vertices, faces, summary: dict, *, sample_points: list | None = None, sample_faces: list | None = None) -> dict:
     """Return distances in mm. Inputs are the GLB mesh in metres after calibration.
 
     Only a single closed, consistently wound component is supported. Work is
@@ -69,6 +69,7 @@ def estimate_thickness(vertices, faces, summary: dict, *, sample_points: list | 
     epsilon = 1e-8
     values = []
     locations = []
+    origin_faces = []
     for face_idx in picks:
         # Uniform point in the selected triangle, avoiding vertices and edges.
         a, b = rng.uniform(0.05, 0.95, size=2)
@@ -98,6 +99,8 @@ def estimate_thickness(vertices, faces, summary: dict, *, sample_points: list | 
             continue
         thickness_mm = nearest * span * 1000.0
         values.append(thickness_mm)
+        if sample_faces is not None:
+            origin_faces.append(int(face_idx))
         if sample_points is not None:
             locations.append((origin * span + low, normals[face_idx].copy(), thickness_mm))
     accepted = len(values)
@@ -106,6 +109,8 @@ def estimate_thickness(vertices, faces, summary: dict, *, sample_points: list | 
     minimum, p10, median = np.quantile(values, [0, 0.1, 0.5])
     if sample_points is not None:
         sample_points.extend(locations)
+    if sample_faces is not None:
+        sample_faces.extend(origin_faces)
     return {
         "status": "sampled", "reason": None, "sample_count": SAMPLE_COUNT,
         "accepted_count": accepted,
