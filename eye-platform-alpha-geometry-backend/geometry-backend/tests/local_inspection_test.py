@@ -36,6 +36,26 @@ class LocalInspectionTests(unittest.TestCase):
         self.assertEqual(len(loaded.geometry), 4)
         np.testing.assert_array_equal(v, before)
 
+    def test_isolated_detail_keeps_length_and_colors_after_glb_export(self):
+        v, f = box(.1, .08, .002)
+        before = v.copy()
+        for mm in (0.05, 2.710, 2.962, 20.0):
+            scene = inspection_scene(v, f, np.array([.01, .02, .03]),
+                                     np.array([0., 1., 0.]), mm, detail=True)
+            glb = scene.export(file_type="glb")
+            loaded = trimesh.load(io.BytesIO(glb), file_type="glb", force="scene", process=False)
+            self.assertEqual(set(loaded.geometry), {"Sample start", "Opposite hit", "Sample chord"})
+            start = loaded.geometry["Sample start"]
+            end = loaded.geometry["Opposite hit"]
+            chord = loaded.geometry["Sample chord"]
+            np.testing.assert_allclose(end.vertices.mean(axis=0) - start.vertices.mean(axis=0),
+                                       [mm/1000, 0, 0], rtol=1e-6, atol=1e-10)
+            self.assertAlmostEqual(np.ptp(chord.vertices[:, 0]) * 1000, mm, places=5)
+            for mesh, color in ((start,[255,50,70,255]), (end,[65,215,255,255]), (chord,[255,199,70,255])):
+                np.testing.assert_array_equal(mesh.visual.vertex_colors[0], color)
+            self.assertLess(start.bounds[1, 0], end.bounds[0, 0])
+        np.testing.assert_array_equal(v, before)
+
     def test_bad_selection_and_uncalibrated(self):
         v, f = box(.02, .02, .02)
         for ix in [-1, 128]:

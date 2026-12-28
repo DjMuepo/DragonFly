@@ -311,7 +311,7 @@ def install(m) -> None:
     @app.get("/v1/projects/{project_id}/models/{model_name}/sample-inspection")
     def sample_inspection(project_id: str, model_name: str, revision_id: str = Query(..., min_length=1),
                           sample_index: int = Query(..., ge=0, lt=128),
-                          mode: str = Query("trace", pattern="^(trace|smooth)$"), auth=Depends(required)):
+                          mode: str = Query("trace", pattern="^(trace|trace_detail|smooth)$"), auth=Depends(required)):
         """Disposable chord or local surface trial. No write or inference."""
         _, revision, path = resolve(auth, project_id, model_name, revision_id)
 
@@ -322,9 +322,9 @@ def install(m) -> None:
                 point, normal, distance, face_index = selected_sample(v, f, analysis["summary"], sample_index)
             except ValueError as error:
                 _fail(422, "sample_unavailable", str(error))
-            if mode == "trace":
+            if mode in ("trace", "trace_detail"):
                 metrics = {"status": "preview", "reason": None}
-                scene = inspection_scene(v, f, point, normal, distance)
+                scene = inspection_scene(v, f, point, normal, distance, detail=mode == "trace_detail")
             else:
                 metrics, scene = smoothing_trial(v, f, point, face_index, distance)
             return {**metrics, "revision_id": revision["id"], "sample_index": sample_index,

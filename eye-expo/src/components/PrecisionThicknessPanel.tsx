@@ -16,7 +16,7 @@ function displayMm(value: number | null): string {
 }
 
 // Independent viewer: it cannot replace the editable model or cleanup overlay.
-function SampleMarkerViewer({ blob, testID = "thin-sample-viewer", alt = "Diagnostic mesh with red below-threshold sample markers" }: { blob: Blob; testID?: string; alt?: string }) {
+function SampleMarkerViewer({ blob, testID = "thin-sample-viewer", alt = "Diagnostic mesh with red below-threshold sample markers", detail = false }: { blob: Blob; testID?: string; alt?: string; detail?: boolean }) {
   const ref = useRef<any>(null);
   const [status, setStatus] = useState('Loading diagnostic preview…');
   useEffect(() => {
@@ -48,7 +48,7 @@ function SampleMarkerViewer({ blob, testID = "thin-sample-viewer", alt = "Diagno
   }, [blob]);
   return <View testID={testID}>
     <View style={styles.preview}>
-      {React.createElement('model-viewer', { ref, 'camera-controls': true, loading: 'eager', exposure: '1.1', style: { width: '100%', height: '100%', touchAction: 'pan-y' }, alt } as any)}
+      {React.createElement('model-viewer', { ref, 'camera-controls': true, loading: 'eager', exposure: '1.1', ...(detail ? { 'camera-orbit': '0deg 90deg auto', 'interaction-prompt': 'none' } : {}), style: { width: '100%', height: '100%', touchAction: 'pan-y' }, alt } as any)}
     </View>
     {status ? <Text style={styles.text}>{status}</Text> : null}
   </View>;
@@ -104,7 +104,7 @@ export function PrecisionThicknessPanel(props: Props) {
   const rank = Math.min(selectedRank, Math.max(0, ranked.length - 1));
   const selected = ranked[rank];
 
-  const inspect = async (mode: 'trace' | 'smooth') => {
+  const inspect = async (mode: SampleInspection['mode']) => {
     if (Platform.OS !== 'web' || !selected || disabled || !eligible || previewRequest.current || !scopeMatches()) return;
     clearPreview();
     const controller = new AbortController();
@@ -227,13 +227,22 @@ export function PrecisionThicknessPanel(props: Props) {
             <Pressable style={[styles.button, previewLoading && styles.disabled]} accessibilityRole="button" disabled={previewLoading} onPress={() => void inspect('trace')} testID="local-sample-trace">
               <Text style={styles.buttonText}>Trace selected sample</Text>
             </Pressable>
+            <Pressable style={[styles.button, previewLoading && styles.disabled]} accessibilityRole="button" disabled={previewLoading} onPress={() => void inspect('trace_detail')} testID="local-sample-detail">
+              <Text style={styles.buttonText}>Show enlarged chord</Text>
+            </Pressable>
             <Text style={styles.text}>Try smoothing only if the nearby surface looks rough. This does not thicken walls or repair the selected thin point.</Text>
             <Pressable style={[styles.button, previewLoading && styles.disabled]} accessibilityRole="button" disabled={previewLoading} onPress={() => void inspect('smooth')} testID="local-sample-smooth">
               <Text style={styles.buttonText}>Preview local smoothing (experimental)</Text>
             </Pressable>
             {previewLoading ? <Text style={styles.text}>Preparing diagnostic preview…</Text> : null}
             {inspection ? <View testID="local-inspection-result">
-              {inspection.mode === 'trace' ? <Text style={styles.text}>Red: sample start. Cyan: opposing hit. Gold: measured chord. The translucent context and marker widths are illustrative; rotate to inspect.</Text> : <>
+              {inspection.mode !== 'smooth' ? <>
+                <Text style={styles.value} testID="local-chord-length">Measured chord: {displayMm(inspection.sample_mm)}</Text>
+                <Text style={styles.text}>Red: sample start. Cyan: opposing hit. Gold: measured chord.</Text>
+                {inspection.mode === 'trace_detail' ?
+                  <Text style={styles.text}>Enlarged isolated view, reoriented for display. Endpoint distance is unchanged; marker widths are illustrative. No model edit.</Text> :
+                  <Text style={styles.text}>Rotate to inspect the location. The surface can hide the internal chord; use Show enlarged chord to see it without the surrounding mesh.</Text>}
+              </> : <>
                 {inspection.status === 'preview' ? <>
                   <Text style={styles.value}>Local trial · {inspection.moved_vertices} moved vertices</Text>
                   <Text style={styles.text}>Neighborhood: {inspection.radius_mm} mm · Maximum movement: {displayMm(inspection.max_displacement_mm ?? null)}</Text>
@@ -242,7 +251,7 @@ export function PrecisionThicknessPanel(props: Props) {
                 </> : <Text style={styles.warn}>{inspection.reason || 'No candidate available.'}</Text>}
                 <Text style={styles.warn}>{inspection.limitation || 'Experimental preview only. No edit is applied.'}</Text>
               </>}
-              {inspectionBlob ? <SampleMarkerViewer key={`${selected.index}:${inspection.mode}`} blob={inspectionBlob} testID="local-inspection-viewer" alt={inspection.mode === 'trace' ? 'Measured sample chord and endpoints' : 'Experimental smoothing candidate with cyan changed faces'} /> : null}
+              {inspectionBlob ? <SampleMarkerViewer key={`${selected.index}:${inspection.mode}`} blob={inspectionBlob} testID="local-inspection-viewer" detail={inspection.mode === 'trace_detail'} alt={inspection.mode === 'trace_detail' ? 'Isolated gold chord between red and cyan endpoints' : inspection.mode === 'trace' ? 'Measured sample chord and endpoints' : 'Experimental smoothing candidate with cyan changed faces'} /> : null}
               <Pressable style={styles.button} accessibilityRole="button" onPress={clearPreview} testID="local-inspection-hide"><Text style={styles.buttonText}>Hide inspection</Text></Pressable>
             </View> : null}
           </View> : null}

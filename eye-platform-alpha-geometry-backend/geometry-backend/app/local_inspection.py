@@ -32,16 +32,29 @@ def selected_sample(vertices, faces, summary, sample_index):
     return point, normal, distance_mm, origin_faces[sample_index]
 
 
-def inspection_scene(vertices, faces, point, normal, distance_mm):
-    """Show the actual chord endpoints; marker/ray widths are illustrative."""
-    body = trimesh.Trimesh(vertices=np.array(vertices, copy=True), faces=np.array(faces, copy=True), process=False)
-    body.visual = trimesh.visual.TextureVisuals(material=trimesh.visual.material.PBRMaterial(
-        baseColorFactor=[160, 173, 195, 100], alphaMode="BLEND", doubleSided=True,
-        metallicFactor=0, roughnessFactor=1))
+def inspection_scene(vertices, faces, point, normal, distance_mm, *, detail=False):
+    """Actual chord endpoints in context, or an isolated, reoriented detail.
+
+    The detail preserves the measured length in metres and omits the body so
+    the interior chord cannot be hidden by the surface. Glyph widths are illustrative.
+    """
     scene = trimesh.Scene()
-    scene.add_geometry(body, node_name="Trace context", geom_name="Trace context")
-    end = point - normal * distance_mm / 1000.0
-    radius = float(np.max(np.ptp(vertices, axis=0))) * 0.008
+    if detail:
+        length = distance_mm / 1000.0
+        if not np.isfinite(length) or length <= 0:
+            raise ValueError("Invalid diagnostic chord length.")
+        point = np.array([-length / 2, 0., 0.])
+        end = np.array([length / 2, 0., 0.])
+        radius = length * 0.10
+    else:
+        body = trimesh.Trimesh(vertices=np.array(vertices, copy=True), faces=np.array(faces, copy=True), process=False)
+        body.visual = trimesh.visual.TextureVisuals(material=trimesh.visual.material.PBRMaterial(
+            baseColorFactor=[160, 173, 195, 100], alphaMode="BLEND", doubleSided=True,
+            metallicFactor=0, roughnessFactor=1))
+        scene.add_geometry(body, node_name="Trace context", geom_name="Trace context")
+        end = point - normal * distance_mm / 1000.0
+        radius = float(np.max(np.ptp(vertices, axis=0))) * 0.008
+        chord_radius = radius * 0.28
     for name, at, color in (
         ("Sample start", point, [255, 50, 70, 255]),
         ("Opposite hit", end, [65, 215, 255, 255]),
@@ -50,7 +63,13 @@ def inspection_scene(vertices, faces, point, normal, distance_mm):
         marker.apply_translation(at)
         marker.visual.face_colors = color
         scene.add_geometry(marker, node_name=name, geom_name=name)
-    chord = trimesh.creation.cylinder(radius=radius * 0.28, segment=[point, end], sections=12)
+    if detail:
+        # Construct at unit scale before scaling to metres. Trimesh's cylinder
+        # factory can discard tiny cap/side triangles at physical scale.
+        chord = trimesh.creation.cylinder(radius=0.045, segment=[[-0.5, 0, 0], [0.5, 0, 0]], sections=12)
+        chord.apply_scale(length)
+    else:
+        chord = trimesh.creation.cylinder(radius=chord_radius, segment=[point, end], sections=12)
     chord.visual.face_colors = [255, 199, 70, 255]
     scene.add_geometry(chord, node_name="Sample chord", geom_name="Sample chord")
     return scene
