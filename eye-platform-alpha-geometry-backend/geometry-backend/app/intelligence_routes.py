@@ -28,6 +28,7 @@ from . import orientation as ori
 from .mesh_editing import validate_for_print
 from .precision_thickness import estimate_thickness, thickness_preview, MIN_THRESHOLD_MM, MAX_THRESHOLD_MM
 from .local_inspection import selected_sample, inspection_scene, smoothing_trial
+from .local_thickening import thickening_trial
 from .mesh_factory import infer_preset, slugify
 from .physical_units import load_scale_metadata, save_scale_metadata, write_stl
 from .projects import ProjectError
@@ -311,8 +312,12 @@ def install(m) -> None:
     @app.get("/v1/projects/{project_id}/models/{model_name}/sample-inspection")
     def sample_inspection(project_id: str, model_name: str, revision_id: str = Query(..., min_length=1),
                           sample_index: int = Query(..., ge=0, lt=128),
-                          mode: str = Query("trace", pattern="^(trace|trace_detail|smooth)$"), auth=Depends(required)):
+                          mode: str = Query("trace", pattern="^(trace|trace_detail|smooth|thicken)$"),
+                          target_mm: Optional[float] = Query(None, ge=MIN_THRESHOLD_MM, le=MAX_THRESHOLD_MM),
+                          auth=Depends(required)):
         """Disposable chord or local surface trial. No write or inference."""
+        if mode == "thicken" and target_mm is None:
+            _fail(422, "target_required", "Choose a target thickness in millimetres.")
         _, revision, path = resolve(auth, project_id, model_name, revision_id)
 
         def work():
@@ -325,6 +330,8 @@ def install(m) -> None:
             if mode in ("trace", "trace_detail"):
                 metrics = {"status": "preview", "reason": None}
                 scene = inspection_scene(v, f, point, normal, distance, detail=mode == "trace_detail")
+            elif mode == "thicken":
+                metrics, scene = thickening_trial(v, f, point, normal, face_index, distance, target_mm)
             else:
                 metrics, scene = smoothing_trial(v, f, point, face_index, distance)
             return {**metrics, "revision_id": revision["id"], "sample_index": sample_index,

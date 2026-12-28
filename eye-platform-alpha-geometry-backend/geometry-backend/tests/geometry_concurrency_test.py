@@ -306,6 +306,17 @@ assert base64.b64decode(detail["preview_glb_base64"]).startswith(b"glTF")
 r = client.get(I, headers=H, params={**ip, "mode": "smooth"})
 assert r.status_code == 200 and r.json()["status"] == "not_available", r.text
 assert r.json()["preview_glb_base64"] is None
+tp = {**ip, "mode": "thicken", "target_mm": 21}
+assert client.get(I, headers=H, params={**ip, "mode": "thicken"}).status_code == 422
+assert client.get(I, headers=H, params={**tp, "target_mm": 101}).status_code == 422
+assert client.get(I, params=tp).status_code == 401
+assert client.get(I, headers=H, params={**tp, "revision_id": "wrong"}).status_code == 409
+r = client.get(I, headers=H, params=tp)
+assert r.status_code == 200 and r.headers["Cache-Control"] == "no-store", r.text
+trial = r.json()
+assert trial["status"] == "not_available" and trial["preview_glb_base64"] is None
+assert trial["target_mm"] == 21 and trial["sample_mm"] == trace["sample_mm"]
+assert trial["revision_id"] == trace["revision_id"] and trial["sample_index"] == 0
 after = client.get(f"/v1/projects/{box_project}", headers=H).json()["project"]
 assert (before["revision_count"], before["cursor_index"]) == (after["revision_count"], after["cursor_index"])
 assert len(PROVIDER_CALLS) == before_calls and ir.HEAVY._value == 1
@@ -318,4 +329,53 @@ assert client.get(I, headers=auth(other), params=ip).status_code in (403, 404)
 assert client.get(I, headers=auth(other), params=detail_params).status_code in (403, 404)
 print("sampled thickness and threshold markers: calibrated 20 mm cube, stale/unauthorized requests refused, no new revision or paid calls")
 print("local inspection: trace and protected cube refusal, no edits/paid calls, stale and unauthorized refused")
+assert client.get(I, headers=auth(other), params=tp).status_code in (403, 404)
+print("local thickness trial: bounded target, protected cube refusal, no edits/paid calls, stale and unauthorized refused")
+# Exercise a successful paired trial through the real revision-scoped route too.
+def fake_tube_reconstruct(request, models_dir, allow_procedural_fallback=False):
+    PROVIDER_CALLS.append(request.job_id)
+    path = models_dir / "precision-test-tube.glb"
+    z = np.linspace(-.04, .04, 41)
+    profile = np.array([[.04, zz] for zz in z] + [[.038, zz] for zz in z[::-1]] + [[.04, z[0]]])
+    mesh = trimesh.creation.revolve(profile, sections=128)
+    mesh.export(path); mesh.export(path.with_suffix(".stl"))
+    return ReconstructionOutput(engine="replicate-remote-gpu", model_name=path.name, model_path=path, stl_name=path.with_suffix(".stl").name, stl_path=path.with_suffix(".stl"), detected_family="object", notes="analytic fixture", provider_kind="ai")
+
+main.reconstruct = fake_tube_reconstruct
+tube_job = client.post("/v1/geometry/generate-from-image", headers=H, data={"label": "tube"}, files={"image": ("tube.jpg", photo(), "image/jpeg")})
+assert tube_job.status_code in (200, 202), tube_job.text
+tube_done = wait(tube_job.json()["job_id"], token)
+assert tube_done["status"] == "done", tube_done
+tube = tube_done["result"]
+tube_project = tube["project_id"]
+cal = client.post("/v1/geometry/calibrate", headers={**H, **key()}, json={"label":"tube", "model_url":tube["model_url"], "project_id":tube_project, "measurement":"80 mm tall"})
+assert cal.status_code == 202, cal.text
+cal_done = wait(cal.json()["job_id"], token)
+assert cal_done["status"] == "done", cal_done
+tube_cal = cal_done["result"]
+tube_name = name_of(tube_cal["model_url"])
+tube_path = main.MODELS_DIR / tube_name
+original_bytes = tube_path.read_bytes()
+tube_before = client.get(f"/v1/projects/{tube_project}", headers=H).json()["project"]
+tube_calls = len(PROVIDER_CALLS)
+tube_base = f"/v1/projects/{tube_project}/models/{tube_name}"
+measure = client.get(tube_base + "/sampled-thickness", headers=H, params={"revision_id": tube_cal["revision_id"]})
+assert measure.status_code == 200 and measure.json()["status"] == "sampled", measure.text
+for ix, mm in enumerate(measure.json()["samples_mm"]):
+    if not 1.9 < mm < 2.1:
+        continue
+    r = client.get(tube_base + "/sample-inspection", headers=H, params={"revision_id": tube_cal["revision_id"], "mode": "thicken", "sample_index": ix, "target_mm": mm+.1})
+    assert r.status_code == 200, r.text
+    result = r.json()
+    if result["status"] == "preview":
+        assert result["chord_after_mm"] > result["chord_before_mm"], result
+        assert abs(result["chord_before_mm"] - mm) < .0001
+        assert base64.b64decode(result["preview_glb_base64"]).startswith(b"glTF")
+        break
+else:
+    raise AssertionError("No accepted tube sample admitted a trial")
+tube_after = client.get(f"/v1/projects/{tube_project}", headers=H).json()["project"]
+assert (tube_before["revision_count"], tube_before["cursor_index"]) == (tube_after["revision_count"], tube_after["cursor_index"])
+assert tube_path.read_bytes() == original_bytes and len(PROVIDER_CALLS) == tube_calls and ir.HEAVY._value == 1
+print("local thickness trial: calibrated tube candidate improved the same chord, saved GLB byte-identical")
 print("geometry_concurrency_test OK")

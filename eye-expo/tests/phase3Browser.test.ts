@@ -144,11 +144,12 @@ class MockBackend {
         if (!revision || revision.id !== query.revision_id) return json({ detail: { code: 'revision_stale', message: 'Revision changed.' } }, 409);
         const index = Number(query.sample_index);
         const mode = query.mode;
-        const candidate = mode !== 'smooth' || index === 0;
+        const candidate = !['smooth', 'thicken'].includes(mode) || index === 0;
         return json({ revision_id: revision.id, sample_index: index, sample_mm: index < 10 ? 2 : 4, mode,
           status: candidate ? 'preview' : 'not_available', reason: candidate ? null : 'Sharp edge protected.',
           preview_glb_base64: candidate ? Buffer.from('glTF-local-' + mode).toString('base64') : null,
-          radius_mm: 5, moved_vertices: 8, max_displacement_mm: .1, roughness_before_mm: .08, roughness_after_mm: .06,
+          radius_mm: 5, moved_vertices: 8, max_displacement_mm: mode === 'thicken' ? .4 : .1, roughness_before_mm: .08, roughness_after_mm: .06,
+          ...(mode === 'thicken' ? {target_mm: Number(query.target_mm), chord_before_mm: 2, chord_after_mm: 2.3, target_met: false} : {}),
           limitation: 'Experimental preview only. No saved model is changed.' });
       }
       if (sub === 'components/preview.glb') {
@@ -472,6 +473,14 @@ async function run() {
     await waitForText(page, '8 moved vertices');
     await page.waitForFunction(() => (document.querySelector('[data-testid="local-inspection-viewer"] model-viewer') as any)?.loaded === true);
     await assertRetiredModelReadable(page, detailSrc, 'glTF-local-trace_detail');
+    await byId(page, 'local-sample-thicken').click();
+    const trialCall = await waitForCall(backend, (c) => c.path.endsWith('/sample-inspection') && c.query.mode === 'thicken', 'thickening GET');
+    assert(trialCall.method === 'GET' && trialCall.query.revision_id === 'r3' && trialCall.query.sample_index === '0' && trialCall.query.target_mm === '3', 'trial is scoped to current sample and target');
+    await waitForText(page, 'Partial improvement; target not reached.');
+    assert((await byId(page, 'local-thickening-comparison').innerText()).includes('2.000 mm → 2.300 mm'), 'paired chord comparison');
+    await byId(page, 'local-inspection-viewer').waitFor({ timeout: 15000 });
+    assert(await viewerSrc(page) === mainBeforeMarkers, 'trial cannot replace editable model');
+    pass('bounded thickness trial is read-only, revision scoped and reports partial improvement');
     await byId(page, 'local-sample-next').click();
     await byId(page, 'local-inspection-viewer').waitFor({ state: 'hidden' });
     assert((await byId(page, 'local-sample-selection').innerText()).includes('Sample 2 of 10'), 'next sample clears old diagnostic');

@@ -102,14 +102,16 @@ export async function fetchThicknessPreview(modelUrl: string, revisionId: string
 
 export type SampleInspection = {
   status: 'preview' | 'not_available'; reason: string | null;
-  revision_id: string; sample_index: number; sample_mm: number; mode: 'trace' | 'trace_detail' | 'smooth';
+  revision_id: string; sample_index: number; sample_mm: number; mode: 'trace' | 'trace_detail' | 'smooth' | 'thicken';
   preview_glb_base64: string | null; radius_mm?: number; moved_vertices?: number;
   max_displacement_mm?: number; roughness_before_mm?: number; roughness_after_mm?: number; limitation?: string;
+  target_mm?: number; chord_before_mm?: number; chord_after_mm?: number; target_met?: boolean;
 };
 
-/** Trace one accepted sample, or trial a local smoothing candidate. No edit job. */
-export async function fetchSampleInspection(modelUrl: string, revisionId: string, sampleIndex: number, mode: 'trace' | 'trace_detail' | 'smooth', signal?: AbortSignal): Promise<SampleInspection> {
+/** Trace one accepted sample, or trial a local smoothing or thickness candidate. No edit job. */
+export async function fetchSampleInspection(modelUrl: string, revisionId: string, sampleIndex: number, mode: SampleInspection['mode'], signal?: AbortSignal, targetMm?: number): Promise<SampleInspection> {
   const params = new URLSearchParams({ revision_id: revisionId, sample_index: String(sampleIndex), mode });
+  if (mode === 'thicken' && targetMm !== undefined) params.set('target_mm', String(targetMm));
   const res = await parse(await fetch(`${modelPath(modelUrl)}/sample-inspection?${params}`, { headers: authHeaders(), signal, cache: 'no-store' }));
   return (await res.json()) as SampleInspection;
 }

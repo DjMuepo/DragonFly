@@ -113,14 +113,21 @@ export function PrecisionThicknessPanel(props: Props) {
     const current = () => previewRequest.current === controller && !controller.signal.aborted && scopeMatches();
     try {
       const data = await geometryQueue.enqueue({
-        key: `local-inspection:${projectId}:${revisionId}:${selected.index}:${mode}`, lane: 'thickness',
+        key: `local-inspection:${projectId}:${revisionId}:${selected.index}:${mode}:${mode === 'thicken' ? thresholdMm : ''}`, lane: 'thickness',
         priority: GEOMETRY_PRIORITY.report, signal: controller.signal,
-        run: (signal) => fetchSampleInspection(modelUrl, revisionId, selected.index, mode, signal),
+        run: (signal) => fetchSampleInspection(modelUrl, revisionId, selected.index, mode, signal, mode === 'thicken' ? thresholdMm : undefined),
       });
       if (!current()) return;
       if (data.revision_id !== revisionId || data.sample_index !== selected.index || data.mode !== mode ||
           !Number.isFinite(data.sample_mm) || Math.abs(data.sample_mm - selected.mm) > 0.0001) {
         throw new Error('This preview does not match the selected measurement. Measure again.');
+      }
+      if (mode === 'thicken' && (data.target_mm !== thresholdMm ||
+          (data.status === 'preview' && (!Number.isFinite(data.chord_before_mm) ||
+            !Number.isFinite(data.chord_after_mm) || Math.abs(data.chord_before_mm! - selected.mm) > 0.0001 ||
+            data.chord_after_mm! <= data.chord_before_mm! || data.chord_after_mm! > thresholdMm + 0.0001 ||
+            data.target_met !== (data.chord_after_mm! >= thresholdMm - 0.0001))))) {
+        throw new Error('The thickness trial does not match this measurement and target.');
       }
       let blob: Blob | null = null;
       if (data.status === 'preview') {
@@ -234,9 +241,22 @@ export function PrecisionThicknessPanel(props: Props) {
             <Pressable style={[styles.button, previewLoading && styles.disabled]} accessibilityRole="button" disabled={previewLoading} onPress={() => void inspect('smooth')} testID="local-sample-smooth">
               <Text style={styles.buttonText}>Preview local smoothing (experimental)</Text>
             </Pressable>
+            <Text style={styles.text}>Try a bounded outward adjustment toward {thresholdMm} mm. Protected or coarse regions may refuse the trial. Nothing is saved.</Text>
+            <Pressable style={[styles.button, previewLoading && styles.disabled]} accessibilityRole="button" disabled={previewLoading} onPress={() => void inspect('thicken')} testID="local-sample-thicken">
+              <Text style={styles.buttonText}>Preview local thickening (experimental)</Text>
+            </Pressable>
             {previewLoading ? <Text style={styles.text}>Preparing diagnostic preview…</Text> : null}
             {inspection ? <View testID="local-inspection-result">
-              {inspection.mode !== 'smooth' ? <>
+              {inspection.mode === 'thicken' ? <>
+                <Text style={styles.value}>Target chord: {displayMm(inspection.target_mm ?? null)}</Text>
+                {inspection.status === 'preview' ? <>
+                  <Text style={styles.value} testID="local-thickening-comparison">Measured chord: {displayMm(inspection.chord_before_mm ?? null)} → {displayMm(inspection.chord_after_mm ?? null)}</Text>
+                  <Text style={styles.text}>{inspection.target_met ? 'Target reached for this chord only.' : 'Partial improvement; target not reached.'}</Text>
+                  <Text style={styles.text}>{inspection.moved_vertices} moved vertices · Maximum movement: {displayMm(inspection.max_displacement_mm ?? null)} · Neighborhood: {inspection.radius_mm} mm</Text>
+                  <Text style={styles.text}>Cyan marks faces touching moved vertices. Compare with the original viewer.</Text>
+                </> : <Text style={styles.warn}>{inspection.reason || 'No candidate available.'}</Text>}
+                <Text style={styles.warn}>{inspection.limitation || 'Experimental preview only. No edit is applied.'}</Text>
+              </> : inspection.mode !== 'smooth' ? <>
                 <Text style={styles.value} testID="local-chord-length">Measured chord: {displayMm(inspection.sample_mm)}</Text>
                 <Text style={styles.text}>Red: sample start. Cyan: opposing hit. Gold: measured chord.</Text>
                 {inspection.mode === 'trace_detail' ?
@@ -251,7 +271,7 @@ export function PrecisionThicknessPanel(props: Props) {
                 </> : <Text style={styles.warn}>{inspection.reason || 'No candidate available.'}</Text>}
                 <Text style={styles.warn}>{inspection.limitation || 'Experimental preview only. No edit is applied.'}</Text>
               </>}
-              {inspectionBlob ? <SampleMarkerViewer key={`${selected.index}:${inspection.mode}`} blob={inspectionBlob} testID="local-inspection-viewer" detail={inspection.mode === 'trace_detail'} alt={inspection.mode === 'trace_detail' ? 'Isolated gold chord between red and cyan endpoints' : inspection.mode === 'trace' ? 'Measured sample chord and endpoints' : 'Experimental smoothing candidate with cyan changed faces'} /> : null}
+              {inspectionBlob ? <SampleMarkerViewer key={`${selected.index}:${inspection.mode}`} blob={inspectionBlob} testID="local-inspection-viewer" detail={inspection.mode === 'trace_detail'} alt={inspection.mode === 'trace_detail' ? 'Isolated gold chord between red and cyan endpoints' : inspection.mode === 'trace' ? 'Measured sample chord and endpoints' : inspection.mode === 'thicken' ? 'Experimental thickness candidate with cyan changed faces' : 'Experimental smoothing candidate with cyan changed faces'} /> : null}
               <Pressable style={styles.button} accessibilityRole="button" onPress={clearPreview} testID="local-inspection-hide"><Text style={styles.buttonText}>Hide inspection</Text></Pressable>
             </View> : null}
           </View> : null}
