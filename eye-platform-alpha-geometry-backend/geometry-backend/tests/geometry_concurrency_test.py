@@ -378,4 +378,51 @@ tube_after = client.get(f"/v1/projects/{tube_project}", headers=H).json()["proje
 assert (tube_before["revision_count"], tube_before["cursor_index"]) == (tube_after["revision_count"], tube_after["cursor_index"])
 assert tube_path.read_bytes() == original_bytes and len(PROVIDER_CALLS) == tube_calls and ir.HEAVY._value == 1
 print("local thickness trial: calibrated tube candidate improved the same chord, saved GLB byte-identical")
+# Phase 3.4: preview, explicit confirmation, authenticated commit, and persistent undo.
+RP = tube_base + "/repair-preview"
+params = {"revision_id": tube_cal["revision_id"], "threshold_mm": 2.1}
+assert client.get(RP, params=params).status_code == 401
+assert client.get(RP, headers=auth(other), params=params).status_code in (403, 404)
+repair = client.get(RP, headers=H, params=params)
+assert repair.status_code == 200, repair.text
+candidate = repair.json()
+assert candidate["status"] == "preview", candidate
+assert base64.b64decode(candidate["preview_glb_base64"]).startswith(b"glTF")
+report = candidate["report"]
+assert report["total_below_after"] < report["total_below_before"], report
+assert tube_path.read_bytes() == original_bytes
+assert client.get(f"/v1/projects/{tube_project}", headers=H).json()["project"]["revision_count"] == tube_before["revision_count"]
+body = {"label": "tube", "project_id": tube_project, "model_url": tube_cal["model_url"], "base_revision_id": tube_cal["revision_id"], "threshold_mm": 2.1, "preview_id": candidate["preview_id"], "confirm": False}
+assert client.post("/v1/geometry/repair", headers={**H, **key()}, json=body).status_code == 422
+body["confirm"] = True
+bad = client.post("/v1/geometry/repair", headers={**H, **key()}, json={**body, "preview_id":"0" * 64})
+assert bad.status_code == 202, bad.text
+assert wait(bad.json()["job_id"], token)["status"] == "error"
+assert client.get(f"/v1/projects/{tube_project}", headers=H).json()["project"]["revision_count"] == tube_before["revision_count"]
+# A non-tip cursor may not create a repair or discard redo history.
+assert client.put(f"/v1/projects/{tube_project}/cursor", headers=H, json={"index": 0}).status_code == 200
+assert client.post("/v1/geometry/repair", headers={**H, **key()}, json=body).status_code == 409
+assert client.put(f"/v1/projects/{tube_project}/cursor", headers=H, json={"index": tube_before["cursor_index"]}).status_code == 200
+saved = client.post("/v1/geometry/repair", headers={**H, **key()}, json=body)
+assert saved.status_code == 202, saved.text
+saved_done = wait(saved.json()["job_id"], token)
+assert saved_done["status"] == "done", saved_done
+repaired = saved_done["result"]
+assert repaired["revision_id"] != tube_cal["revision_id"]
+assert repaired["validation"]["repair_report"] == report
+clean = ga.load_mesh_preserving(main.MODELS_DIR / name_of(repaired["model_url"])).mesh
+source = ga.load_mesh_preserving(tube_path).mesh
+np.testing.assert_array_equal(source.faces, clean.faces)
+np.testing.assert_allclose(source.bounds, clean.bounds, atol=1e-10, rtol=0)
+assert clean.is_watertight and clean.is_winding_consistent
+stl = trimesh.load(main.MODELS_DIR / name_of(repaired["stl_download_url"]))
+np.testing.assert_allclose(sorted(stl.extents), sorted(clean.extents * 1000), atol=.0001, rtol=0)
+view = client.get(f"/v1/projects/{tube_project}", headers=H).json()["project"]
+assert view["revision_count"] == tube_before["revision_count"] + 1
+assert view["revisions"][-1]["validation"]["repair_report"] == report
+assert client.get(RP, headers=H, params=params).status_code == 409
+for index in (tube_before["cursor_index"], view["cursor_index"]):
+    assert client.put(f"/v1/projects/{tube_project}/cursor", headers=H, json={"index": index}).json()["project"]["cursor_index"] == index
+assert tube_path.read_bytes() == original_bytes and len(PROVIDER_CALLS) == tube_calls and ir.HEAVY._value == 1
+print("intelligent repair: validated preview, invalid/stale confirmation refused, saved GLB/STL, report, original intact and undo/redo; no paid calls")
 print("geometry_concurrency_test OK")

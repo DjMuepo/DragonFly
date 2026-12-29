@@ -29,6 +29,7 @@ from .mesh_editing import validate_for_print
 from .precision_thickness import estimate_thickness, thickness_preview, MIN_THRESHOLD_MM, MAX_THRESHOLD_MM
 from .local_inspection import selected_sample, inspection_scene, smoothing_trial
 from .local_thickening import thickening_trial
+from .geometry_repair import plan_repair, repair_fingerprint
 from .mesh_factory import infer_preset, slugify
 from .physical_units import load_scale_metadata, save_scale_metadata, write_stl
 from .projects import ProjectError
@@ -103,6 +104,17 @@ class OrientRequest(BaseModel):
     confirm: bool = False
 
 
+class RepairRequest(BaseModel):
+    label: str = "Object"
+    model_url: str
+    project_id: str
+    base_revision_id: str = Field(min_length=1)
+    threshold_mm: float = Field(ge=MIN_THRESHOLD_MM, le=MAX_THRESHOLD_MM)
+    sample_index: Optional[int] = Field(default=None, ge=0, lt=128)
+    preview_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    confirm: bool = False
+
+
 def _fail(status: int, code: str, message: str):
     raise HTTPException(status_code=status, detail={"code": code, "message": message})
 
@@ -167,7 +179,7 @@ def install(m) -> None:
             "provider": caps,
             "multi_view_inference": caps["multi_view_inference"],
             "note": "The reconstruction provider reads exactly one photo. Extra photos help you pick the best view but do not change the reconstruction." if not caps["multi_view_inference"] else "",
-            "features": ["photo_check", "isolation_preview", "confirmed_crop", "geometry_analysis", "component_cleanup", "cleanup_plan", "orientation", "quality_report", "axis_frame", "busy_retry_after", "component_pick_overlay", "conservative_isolation_v2", "sampled_thickness_v1", "thin_sample_preview_v1"],
+            "features": ["photo_check", "isolation_preview", "confirmed_crop", "geometry_analysis", "component_cleanup", "cleanup_plan", "orientation", "quality_report", "axis_frame", "busy_retry_after", "component_pick_overlay", "conservative_isolation_v2", "sampled_thickness_v1", "thin_sample_preview_v1", "bounded_repair_v1"],
             "concurrency": {"heavy_slots": 1, "busy_wait_seconds": HEAVY_WAIT_SECONDS, "busy_max_waiters": HEAVY_MAX_WAITERS, "busy_retry_after_seconds": HEAVY_RETRY_AFTER_SECONDS},
         }
 
@@ -338,6 +350,90 @@ def install(m) -> None:
                     "mode": mode, "sample_mm": float(distance),
                     "preview_glb_base64": base64.b64encode(scene.export(file_type="glb")).decode("ascii") if scene is not None else None}
         return Response(json.dumps(guarded(work)), media_type="application/json", headers={"Cache-Control": "no-store"})
+
+    def require_repair_tip(project_id, revision_id):
+        project = RUNTIME.repo.get_project(project_id)
+        revisions = RUNTIME.repo.list_revisions(project_id)
+        if not project or not revisions or revisions[-1]["id"] != revision_id or project["cursor_index"] != len(revisions) - 1:
+            _fail(409, "revision_stale", "Repair requires the current latest revision. Reopen the project or redo to its latest version.")
+
+    def repair_candidate(path, project_id, revision_id, threshold_mm, sample_index):
+        loaded, analysis, metadata = analyse_path(path)
+        report, mesh, scene = plan_repair(loaded, analysis["summary"], threshold_mm, sample_index)
+        preview_id = repair_fingerprint(project_id, revision_id, loaded.sha256, metadata, threshold_mm, sample_index, mesh)
+        return report, mesh, scene, metadata, preview_id
+
+    @app.get("/v1/projects/{project_id}/models/{model_name}/repair-preview")
+    def repair_preview(project_id: str, model_name: str, revision_id: str = Query(..., min_length=1),
+                       threshold_mm: float = Query(..., ge=MIN_THRESHOLD_MM, le=MAX_THRESHOLD_MM),
+                       sample_index: Optional[int] = Query(None, ge=0, lt=128), auth=Depends(required)):
+        _, _, path = resolve(auth, project_id, model_name, revision_id)
+        require_repair_tip(project_id, revision_id)
+
+        def work():
+            try:
+                report, _, scene, _, preview_id = repair_candidate(path, project_id, revision_id, threshold_mm, sample_index)
+            except ValueError as error:
+                return {"status": "not_available", "revision_id": revision_id, "reason": str(error)}
+            require_repair_tip(project_id, revision_id)
+            return {"status": "preview", "revision_id": revision_id, "preview_id": preview_id,
+                    "sample_index": sample_index, "report": report,
+                    "preview_glb_base64": base64.b64encode(scene.export(file_type="glb")).decode("ascii")}
+        return Response(json.dumps(guarded(work)), media_type="application/json", headers={"Cache-Control": "no-store"})
+
+    @app.post("/v1/geometry/repair", response_model=m.GeometryJobResponse, status_code=202)
+    def repair(payload: RepairRequest, request: Request, background: BackgroundTasks,
+               idempotency_key: Optional[str] = Header(default=None), auth=Depends(required)):
+        if not payload.confirm:
+            _fail(422, "confirmation_required", "Confirm the validated repair preview before saving.")
+        filename = Path(urlparse(payload.model_url).path).name
+        _, _, path = resolve(auth, payload.project_id, filename, payload.base_revision_id)
+        require_repair_tip(payload.project_id, payload.base_revision_id)
+        label = m.classify_label(payload.label)
+        fingerprint = hashlib.sha256(f"repair|{payload.project_id}|{payload.base_revision_id}|{payload.preview_id}|{payload.threshold_mm}|{payload.sample_index}".encode()).hexdigest()
+        return m._queue_derived_job(request, background, "edit", "bounded-geometry-repair", "deterministic_edit",
+                                    auth, payload.model_url, payload.project_id, idempotency_key, fingerprint,
+                                    run_repair, label, path, payload)
+
+    def run_repair(job_id, base_url, label, path, payload):
+        job = m.JOBS[job_id]
+        job.update(status="processing", progress=35)
+        out = MODELS_DIR / f"{slugify(label)}-repair-{job_id}.glb"
+        try:
+            if not HEAVY.acquire(timeout=60):
+                raise ValueError("The geometry service is busy. Preview again and retry.")
+            try:
+                require_repair_tip(payload.project_id, payload.base_revision_id)
+                report, mesh, _, metadata, preview_id = repair_candidate(path, payload.project_id, payload.base_revision_id, payload.threshold_mm, payload.sample_index)
+                if preview_id != payload.preview_id:
+                    raise ValueError("The validated candidate changed. Preview again before saving.")
+                mesh.export(out, file_type="glb")
+                # Validate the actual serialized artifact; never use the cyan diagnostic GLB as the saved model.
+                restored = ga.load_mesh_preserving(out).mesh
+                if (restored.triangles.shape != mesh.triangles.shape or
+                        not np.allclose(restored.triangles, mesh.triangles, rtol=0, atol=1e-10)):
+                    raise ValueError("The exported candidate did not preserve validated geometry.")
+                write_stl(restored, out.with_suffix(".stl"), metadata.frame, 1000.)
+                save_scale_metadata(out, metadata)
+                validation = validation_for(restored, metadata)
+                validation["repair_report"] = report
+                validation["warnings"].append(report["limitation"])
+                summary = f"Validated bounded repair of {len(report['adjusted'])} sampled location(s). Paired samples below threshold: {report['total_below_before']} → {report['total_below_after']}. Original revision kept."
+                # Persistence also verifies current tip inside the revision transaction.
+                finish(job, base_url, label, out, metadata, summary, ["bounded sampled thickness repair"], validation, engine="bounded-geometry-repair")
+            finally:
+                HEAVY.release()
+        except (ValueError, HTTPException) as error:
+            message = str(error.detail.get("message", "Reopen the project.")) if isinstance(error, HTTPException) and isinstance(error.detail, dict) else str(error)
+            job.update(status="error", progress=100, error=message, error_code="repair_refused")
+        except Exception:
+            job.update(status="error", progress=100, error="Repair could not be saved. Reopen the project to verify its revision.", error_code="repair_failed")
+        finally:
+            # On a failed finalizer some files can already be registered, so never unlink registered artifacts.
+            if job.get("status") == "error":
+                for file in (out, out.with_suffix(".stl"), out.with_suffix(".metadata.json")):
+                    if RUNTIME.repo.get_artifact_by_filename(file.name) is None:
+                        file.unlink(missing_ok=True)
 
     @app.get("/v1/projects/{project_id}/models/{model_name}/quality-report")
     def quality_report(project_id: str, model_name: str, auth=Depends(required)):

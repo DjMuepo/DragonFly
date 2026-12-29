@@ -50,7 +50,7 @@ class MockBackend {
   currentIdForModel = '';
 
   analysis(name: string) {
-    const cleaned = /cleaned|oriented|edited|calibrated/.test(name);
+    const cleaned = /cleaned|oriented|edited|calibrated|repaired/.test(name);
     const rev = this.revisions.find((r) => r.model_name === name)!;
     const dims = rev.validation.dimensions_mm || rev.validation.dimensions_model_units;
     const components = cleaned
@@ -60,7 +60,7 @@ class MockBackend {
         { id: 'c_debris0001', category: 'probable_floating_debris', reasons: ['Detached from the main body (gap 0.85 of the model size).', 'Tiny surface share (1.5%).'], faces: 10, vertices: 5, area_share: 0.015, separation: 0.85 },
         { id: 'c_debris0002', category: 'probable_floating_debris', reasons: ['Detached from the main body.'], faces: 10, vertices: 5, area_share: 0.015, separation: 0.6 },
       ];
-    const upright = /oriented|edited|calibrated/.test(name);
+    const upright = /oriented|edited|calibrated|repaired/.test(name);
     return {
       ok: true, revision_id: rev.id, revision_seq: rev.seq,
       summary: { component_count: components.length, vertices: 100, faces: 200, scale_status: rev.scale_status, integrity: { watertight: true, boundary_edges: 0, nonmanifold_edges: 0, degenerate_faces: 0 }, dimensions_mm: null, labelled_extents: { width: dims.width, height: dims.height, depth: dims.depth }, labelled_dimensions_mm: rev.scale_status === 'calibrated' ? { width: dims.width, height: dims.height, depth: dims.depth } : null, axis_frame: { convention: 'y_up', up_axis: 'y', width_axis: 'x', depth_axis: 'z', height_axis: 'y' } },
@@ -90,6 +90,11 @@ class MockBackend {
   }
   jobResult(rev: Rev, extra: Record<string, unknown> = {}) {
     return { job_id: `job-${rev.id}`, status: 'done', progress: 100, provider: 'deterministic-mesh-editor', provider_kind: rev.provider_kind, project_id: 'p1', result: { ok: true, job_id: `job-${rev.id}`, engine: 'deterministic-mesh-editor', provider_kind: rev.provider_kind, status: 'done', label: 'bottle', detected_family: 'bottle', model_name: rev.model_name, model_url: modelUrl(rev.model_name), download_url: modelUrl(rev.model_name), stl_download_url: modelUrl(rev.model_name.replace(/\.glb$/, '.stl')), created_at: 1760000000, notes: rev.summary || '', change_kind: 'geometry', edit_summary: rev.summary, operations: [], validation: rev.validation, scale_status: rev.scale_status, calibration: rev.calibration, axis_convention: 'y_up', up_axis: 'y', project_id: 'p1', revision_id: rev.id, revision_seq: rev.seq, ...extra } };
+  }
+
+  repairReport(threshold: number, sample: number | null) {
+    const adjusted = (sample === null ? [0, 1, 2, 3] : [sample]).map(sample_index => ({ sample_index, before_mm: 2, after_mm: threshold }));
+    return { threshold_mm: threshold, valid_samples: 120, attempted: adjusted.length, total_below_before: 10, total_below_after: 10 - adjusted.length, minimum_before_mm: 2, minimum_after_mm: 2, adjusted, skipped: [], unattempted: 10 - adjusted.length, maximum_movement_mm: .4, moved_vertices: 8, contact_pairs_checked: 20, watertight: true, bounds_preserved: true, limitation: 'Sampled checks only; printability is not verified.' };
   }
 
   async handle(route: Route) {
@@ -139,6 +144,12 @@ class MockBackend {
         if (!revision || revision.id !== query.revision_id) return json({ detail: { code: 'revision_stale', message: 'Revision changed.' } }, 409);
         return route.fulfill({ status: 200, contentType: 'model/gltf-binary', body: 'glTF-thin-samples' });
       }
+      if (sub === 'repair-preview') {
+        const revision = this.revisions[this.cursor];
+        if (revision.id !== query.revision_id || revision.model_name !== name) return json({ detail: { code: 'revision_stale', message: 'Revision changed.' } }, 409);
+        const sample = query.sample_index == null ? null : Number(query.sample_index);
+        return json({ status: 'preview', revision_id: revision.id, preview_id: 'a'.repeat(64), sample_index: sample, report: this.repairReport(Number(query.threshold_mm), sample), preview_glb_base64: Buffer.from('glTF-repair-preview').toString('base64') });
+      }
       if (sub === 'sample-inspection') {
         const revision = this.revisions.find((r) => r.model_name === name);
         if (!revision || revision.id !== query.revision_id) return json({ detail: { code: 'revision_stale', message: 'Revision changed.' } }, 409);
@@ -181,6 +192,12 @@ class MockBackend {
     if (p === '/v1/geometry/calibrate' && method === 'POST') {
       const value = Number((body.measurement.match(/(\d+(?:\.\d+)?)/) || [])[1] || 100);
       const rev = this.addRevision('calibration', 'calibration', 'bottle-calibrated.glb', { width: Math.round(value / 3 * 100) / 100, height: value, depth: Math.round(value / 3 * 100) / 100 }, 'calibrated', `Calibrated height to ${value} mm.`, { calibration: { axis: 'height', value_mm: value, source_measurement: body.measurement } });
+      return json(this.jobResult(rev), 202);
+    }
+    if (p === '/v1/geometry/repair' && method === 'POST') {
+      const source = this.revisions[this.cursor];
+      if (!body.confirm || body.preview_id !== 'a'.repeat(64) || body.base_revision_id !== source.id || this.cursor !== this.revisions.length - 1) return json({ detail: { code: 'revision_stale', message: 'Preview invalid.' } }, 409);
+      const rev = this.addRevision('edit', 'deterministic_edit', 'bottle-repaired.glb', source.validation.dimensions_mm, 'calibrated', 'Validated repair; original kept.', { calibration: source.calibration, validation: { repair_report: this.repairReport(body.threshold_mm, body.sample_index ?? null) } });
       return json(this.jobResult(rev), 202);
     }
     if (p === '/v1/geometry/edit' && method === 'POST') {
@@ -533,6 +550,35 @@ async function run() {
     const stlFetch = backend.calls.find((c) => c.path.endsWith('.stl') && c.method === 'GET');
     assert(stlFetch, 'STL artifact must be fetched from the project artifact route');
     pass('GLB and STL downloads trigger named file downloads');
+
+    // Phase 3.4: preview remains read-only; confirmation creates a separate revision.
+    await byId(page, 'precision-thickness-measure').click();
+    await byId(page, 'thin-sample-threshold').fill('3');
+    await byId(page, 'repair-single').click();
+    await byId(page, 'repair-preview-result').waitFor({ timeout: 15000 });
+    const repairPreview = await waitForCall(backend, c => c.path.endsWith('/repair-preview'), 'selected repair preview');
+    assert(repairPreview.query.revision_id === 'r4' && repairPreview.query.sample_index === '0', 'selected preview scoped to saved revision and chosen sample');
+    assert((await persistedState(page)).modelHistory.length === 5, 'repair preview has no saved revision');
+    await byId(page, 'thin-sample-threshold').fill('4');
+    await byId(page, 'repair-preview-result').waitFor({ state: 'hidden' });
+    assert(!backend.calls.some(c => c.path === '/v1/geometry/repair'), 'threshold change invalidates preview');
+    await byId(page, 'thin-sample-threshold').fill('3');
+    await byId(page, 'repair-batch').click();
+    await byId(page, 'repair-preview-result').waitFor({ timeout: 15000 });
+    await byId(page, 'repair-cancel').click();
+    await byId(page, 'repair-preview-result').waitFor({ state: 'hidden' });
+    await byId(page, 'repair-batch').click();
+    await byId(page, 'repair-preview-result').waitFor({ timeout: 15000 });
+    await byId(page, 'repair-apply').click({ timeout: 15000 });
+    const applied = await waitForCall(backend, c => c.path === '/v1/geometry/repair', 'repair POST');
+    assert(applied.body.confirm === true && applied.body.base_revision_id === 'r4' && applied.body.sample_index == null, 'only confirmed batch is saved');
+    await byId(page, 'saved-repair-report').waitFor({ timeout: 15000 });
+    assert((await persistedState(page)).modelHistory.length === 6, 'repair appends a revision');
+    await byId(page, 'editor-undo').click();
+    await byId(page, 'saved-repair-report').waitFor({ state: 'hidden' });
+    await byId(page, 'editor-redo').click();
+    await byId(page, 'saved-repair-report').waitFor({ timeout: 15000 });
+    pass('validated repair preview/cancel/confirm, persistent report and undo/redo');
 
     // 9. Reset returns to the original generation
     await byId(page, 'editor-reset').click();

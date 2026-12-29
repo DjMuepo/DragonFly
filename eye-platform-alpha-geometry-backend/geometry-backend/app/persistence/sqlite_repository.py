@@ -164,6 +164,11 @@ class SqliteRepository(Repository):
         try:
             with self._tx() as conn:
                 top = conn.execute("SELECT COALESCE(MAX(seq), -1) AS top FROM revisions WHERE project_id = ?", (project_id,)).fetchone()["top"]
+                if revision.get("require_current_tip"):
+                    active = conn.execute("SELECT seq FROM revisions WHERE project_id = ? AND superseded_at IS NULL ORDER BY seq", (project_id,)).fetchall()
+                    project = conn.execute("SELECT cursor_index FROM projects WHERE id = ?", (project_id,)).fetchone()
+                    if not active or not project or active[-1]["seq"] != base_seq or project["cursor_index"] != len(active) - 1:
+                        raise ValueError("Repair source revision is no longer the current tip.")
                 if base_seq is not None:
                     conn.execute("UPDATE revisions SET superseded_at = ? WHERE project_id = ? AND seq > ? AND superseded_at IS NULL", (now, project_id, base_seq))
                 seq = top + 1

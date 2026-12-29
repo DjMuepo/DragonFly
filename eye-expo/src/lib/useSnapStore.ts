@@ -1,3 +1,4 @@
+import type { RepairReport } from './intelligenceApi';
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
 import { Platform } from 'react-native';
@@ -40,6 +41,7 @@ export type ModelRevision = {
   scaleStatus?: 'unknown' | 'calibrated';
   calibration?: { axis: 'width' | 'depth' | 'height'; value_mm: number; source_measurement: string };
   validation?: {
+    repair_report?: RepairReport;
     watertight: boolean;
     mesh_integrity: { winding_consistent: boolean; body_count: number; vertices: number; faces: number };
     scale_status: 'unknown' | 'calibrated';
@@ -88,6 +90,10 @@ type SnapState = {
   downloadUrl?: string;
   modelHistory: ModelRevision[];
   modelHistoryIndex: number;
+  /** Transient, shared mutation lock; never persisted. */
+  modelMutation?: "repair" | "editor" | "cleanup";
+  beginModelMutation: (owner: "repair" | "editor" | "cleanup") => boolean;
+  endModelMutation: (owner: "repair" | "editor" | "cleanup") => void;
   projectId?: string;
   projectName?: string;
   projectSyncError?: string;
@@ -260,6 +266,11 @@ export const useSnapStore = create<SnapState>()(persist((set, get) => {
   };
   return {
   ...resetState(),
+  beginModelMutation: (owner) => {
+    if (get().modelMutation) return false;
+    set({ modelMutation: owner }); return true;
+  },
+  endModelMutation: (owner) => { if (get().modelMutation === owner) set({ modelMutation: undefined }); },
   userProfile: { interests: [], skillLevel: 'beginner' },
   authToken: undefined,
   currentUser: undefined,
@@ -301,17 +312,17 @@ export const useSnapStore = create<SnapState>()(persist((set, get) => {
     const next = appendRevision(state.modelHistory, state.modelHistoryIndex, revision);
     return { modelHistory: next.history, modelHistoryIndex: next.index, generatedModelUrl: revision.url, generatedModelName: revision.name, generatedStlUrl: revision.stlUrl, generatedProviderKind: revision.providerKind, modelDownloadUrl: revision.url, modelUrl: revision.url };
   }),
-  undoModelEdit: () => { set((state) => {
+  undoModelEdit: () => { if (get().modelMutation) return; set((state) => {
     const next = undoRevision(state.modelHistory, state.modelHistoryIndex);
     const revision = currentRevision(next);
     return revision ? { modelHistoryIndex: next.index, generatedModelUrl: revision.url, generatedModelName: revision.name, generatedStlUrl: revision.stlUrl, generatedProviderKind: revision.providerKind, modelDownloadUrl: revision.url, modelUrl: revision.url } : {};
   }); syncCursor(); },
-  redoModelEdit: () => { set((state) => {
+  redoModelEdit: () => { if (get().modelMutation) return; set((state) => {
     const next = redoRevision(state.modelHistory, state.modelHistoryIndex);
     const revision = currentRevision(next);
     return revision ? { modelHistoryIndex: next.index, generatedModelUrl: revision.url, generatedModelName: revision.name, generatedStlUrl: revision.stlUrl, generatedProviderKind: revision.providerKind, modelDownloadUrl: revision.url, modelUrl: revision.url } : {};
   }); syncCursor(); },
-  resetModelEdits: () => { set((state) => {
+  resetModelEdits: () => { if (get().modelMutation) return; set((state) => {
     const next = resetRevisions(state.modelHistory);
     const revision = currentRevision(next);
     return revision ? { modelHistoryIndex: next.index, generatedModelUrl: revision.url, generatedModelName: revision.name, generatedStlUrl: revision.stlUrl, generatedProviderKind: revision.providerKind, modelDownloadUrl: revision.url, modelUrl: revision.url } : {};

@@ -30,13 +30,16 @@ export function AiMeshEditor() {
   const resetModelEdits = useSnapStore((state) => state.resetModelEdits);
   const [prompt, setPrompt] = useState('');
   const [measurement, setMeasurement] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [working, setBusy] = useState(false);
+  const modelMutation = useSnapStore(state => state.modelMutation);
+  const busy = working || !!modelMutation;
   const [message, setMessage] = useState<string | null>(null);
   const submitting = useRef(false);
   const revision = modelHistory[modelHistoryIndex];
 
   const applyEdit = async (instruction = prompt) => {
     if (!generatedModelUrl || !instruction.trim() || submitting.current) return;
+    if (!useSnapStore.getState().beginModelMutation("editor")) return;
     submitting.current = true;
     try {
       if (!modelHistory.length) {
@@ -51,6 +54,7 @@ export function AiMeshEditor() {
     } catch (error: any) {
       setMessage(error?.message || 'The edit could not be applied. Try a supported instruction.');
     } finally {
+      useSnapStore.getState().endModelMutation("editor");
       submitting.current = false;
       setBusy(false);
     }
@@ -58,6 +62,7 @@ export function AiMeshEditor() {
 
   const calibrate = async () => {
     if (!generatedModelUrl || !measurement.trim() || submitting.current) return;
+    if (!useSnapStore.getState().beginModelMutation("editor")) return;
     submitting.current = true;
     try {
       if (!modelHistory.length) {
@@ -72,6 +77,7 @@ export function AiMeshEditor() {
     } catch (error: any) {
       setMessage(error?.message || 'Calibration failed. Enter one known dimension and try again.');
     } finally {
+      useSnapStore.getState().endModelMutation("editor");
       submitting.current = false;
       setBusy(false);
     }
@@ -139,9 +145,9 @@ export function AiMeshEditor() {
         {busy ? <ActivityIndicator color="#071519" /> : <Text style={styles.applyText}>Apply Edit</Text>}
       </Pressable>
       <View style={styles.history}>
-        <Pressable style={[styles.historyButton, modelHistoryIndex <= 0 && styles.disabled]} onPress={undoModelEdit} disabled={modelHistoryIndex <= 0} testID="editor-undo"><Text style={styles.historyText}>Undo</Text></Pressable>
-        <Pressable style={[styles.historyButton, modelHistoryIndex >= modelHistory.length - 1 && styles.disabled]} onPress={redoModelEdit} disabled={modelHistoryIndex >= modelHistory.length - 1} testID="editor-redo"><Text style={styles.historyText}>Redo</Text></Pressable>
-        <Pressable style={[styles.historyButton, modelHistoryIndex <= 0 && styles.disabled]} onPress={resetModelEdits} disabled={modelHistoryIndex <= 0} testID="editor-reset"><Text style={styles.historyText}>Reset</Text></Pressable>
+        <Pressable style={[styles.historyButton, modelHistoryIndex <= 0 && styles.disabled]} onPress={undoModelEdit} disabled={busy || modelHistoryIndex <= 0} testID="editor-undo"><Text style={styles.historyText}>Undo</Text></Pressable>
+        <Pressable style={[styles.historyButton, modelHistoryIndex >= modelHistory.length - 1 && styles.disabled]} onPress={redoModelEdit} disabled={busy || modelHistoryIndex >= modelHistory.length - 1} testID="editor-redo"><Text style={styles.historyText}>Redo</Text></Pressable>
+        <Pressable style={[styles.historyButton, modelHistoryIndex <= 0 && styles.disabled]} onPress={resetModelEdits} disabled={busy || modelHistoryIndex <= 0} testID="editor-reset"><Text style={styles.historyText}>Reset</Text></Pressable>
       </View>
       {message ? <Text style={styles.message} testID="editor-message">{message}</Text> : null}
       {revision?.validation ? (

@@ -160,3 +160,26 @@ export const orientGeometry = (p: { label?: string; modelUrl: string; projectId:
   label: p.label || 'Object', model_url: p.modelUrl, project_id: p.projectId, base_revision_id: p.baseRevisionId,
   source_up: p.sourceUp, center: p.center !== false, ground: p.ground !== false, confirm: true,
 });
+
+export type RepairReport = {
+  threshold_mm: number; valid_samples: number; attempted: number;
+  total_below_before: number; total_below_after: number; minimum_before_mm: number; minimum_after_mm: number;
+  adjusted: { sample_index: number; before_mm: number; after_mm: number }[];
+  skipped: { sample_index: number; reason: string }[]; unattempted: number;
+  maximum_movement_mm: number; moved_vertices: number; contact_pairs_checked: number;
+  watertight: boolean; bounds_preserved: boolean; limitation: string;
+};
+export type RepairPreview = {
+  status: 'preview' | 'not_available'; revision_id: string; reason?: string;
+  preview_id?: string; sample_index?: number | null; report?: RepairReport; preview_glb_base64?: string;
+};
+export async function fetchRepairPreview(modelUrl: string, revisionId: string, threshold: number, sampleIndex: number | null, signal?: AbortSignal): Promise<RepairPreview> {
+  const params = new URLSearchParams({ revision_id: revisionId, threshold_mm: String(threshold) });
+  if (sampleIndex !== null) params.set('sample_index', String(sampleIndex));
+  const res = await parse(await fetch(`${modelPath(modelUrl)}/repair-preview?${params}`, { headers: authHeaders(), signal, cache: 'no-store' }));
+  return await res.json();
+}
+export const applyRepair = (p: { modelUrl: string; projectId: string; revisionId: string; label?: string; threshold: number; sampleIndex: number | null; previewId: string }) => postJob('/v1/geometry/repair', {
+  model_url: p.modelUrl, project_id: p.projectId, base_revision_id: p.revisionId, label: p.label || 'Object',
+  threshold_mm: p.threshold, sample_index: p.sampleIndex, preview_id: p.previewId, confirm: true,
+});

@@ -42,7 +42,7 @@ def _first_hit(v, f, point, direction, origin_face):
     d = (point - lo) / span - a
     u = np.einsum("ij,ij->i", d, p) * inv
     q = np.cross(d, e1)
-    w = q @ direction * inv
+    w = np.einsum("j,ij->i", direction, q) * inv
     t = np.einsum("ij,ij->i", e2, q) * inv
     eps = 1e-8
     valid &= (u >= -eps) & (w >= -eps) & (u + w <= 1 + eps) & (t > eps)

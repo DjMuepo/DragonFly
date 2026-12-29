@@ -55,6 +55,7 @@ export function GeometryPanel({ onPreview }: Props) {
   const [loading, setLoading] = useState(false);
   const [retryNotice, setRetryNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const modelMutation = useSnapStore(s => s.modelMutation);
   const [highlighting, setHighlighting] = useState(false);
   const [highlightError, setHighlightError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -253,7 +254,7 @@ export function GeometryPanel({ onPreview }: Props) {
   };
 
   const ask = async (kind: PendingKind) => {
-    if (!analysis || !modelUrl || !projectId || busy || submitting.current) return;
+    if (!analysis || !modelUrl || !projectId || busy || submitting.current || useSnapStore.getState().modelMutation) return;
     if (!revisionId || revisionId !== analysis.revision_id) {
       setError('Reopen the saved project before editing this model.');
       return;
@@ -295,6 +296,7 @@ export function GeometryPanel({ onPreview }: Props) {
     if (!approved || busy || submitting.current || !scopeCurrent(approved.scope)) return;
     if (approved.snapshot && !canConfirmPreview(approved.snapshot, liveScope(), approved.view, approved.status)) return;
     if (!approved.snapshot && !approved.sourceUp) return;
+    if (!useSnapStore.getState().beginModelMutation("cleanup")) return;
     submitting.current = true; setBusy(true); setError(null);
     try {
       // Serialize with reads but do not automatically retry mutations.
@@ -318,11 +320,11 @@ export function GeometryPanel({ onPreview }: Props) {
         invalidatePending();
         setError(errorText(e, 'The change could not be applied. Re-analyse before trying again.'));
       }
-    } finally { submitting.current = false; setBusy(false); }
+    } finally { useSnapStore.getState().endModelMutation("cleanup"); submitting.current = false; setBusy(false); }
   };
 
   const cancelPending = () => { if (!submitting.current) invalidatePending(); };
-  const canConfirm = !!pending && !busy && (pending.snapshot ? canConfirmPreview(pending.snapshot, liveScope(), pending.view, pending.status) : !!pending.sourceUp && scopeCurrent(pending.scope));
+  const canConfirm = !!pending && !busy && !modelMutation && (pending.snapshot ? canConfirmPreview(pending.snapshot, liveScope(), pending.view, pending.status) : !!pending.sourceUp && scopeCurrent(pending.scope));
   const integrity = analysis?.summary.integrity;
   const frame = analysis?.axis_frame;
   const legacy = frame?.convention === 'legacy_z_up';
@@ -331,17 +333,17 @@ export function GeometryPanel({ onPreview }: Props) {
   const partCount = analysis?.summary.component_count ?? 0;
   return (
     <View style={styles.panel} testID="geometry-panel">
-      <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} disabled={submitting.current} onPress={() => { if (open) invalidatePending(); setOpen(!open); }} style={styles.header} testID="geometry-toggle">
+      <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} disabled={submitting.current || !!modelMutation} onPress={() => { if (open) invalidatePending(); setOpen(!open); }} style={styles.header} testID="geometry-toggle">
         <Text style={styles.title}>Geometry check &amp; cleanup</Text><Text style={styles.toggle}>{open ? 'Hide' : 'Analyse'}</Text>
       </Pressable>
       {open ? (
         <View>
           {loading ? <View style={styles.row} testID="geometry-loading"><ActivityIndicator color="#18c6d1" /><Text style={styles.text}>Analysing geometry…</Text><Pressable onPress={cancelLoad} accessibilityRole="button" testID="geometry-cancel-analysis"><Text style={styles.link}>Cancel</Text></Pressable></View> : null}
           {retryNotice ? <Text style={styles.small} testID="geometry-retry-notice">{retryNotice}</Text> : null}
-          {error ? <View><Text style={styles.error} accessibilityRole="alert" testID="geometry-error">{error}</Text><Pressable style={styles.btn} disabled={submitting.current} onPress={load} testID="geometry-retry"><Text style={styles.btnText}>Retry</Text></Pressable></View> : null}
+          {error ? <View><Text style={styles.error} accessibilityRole="alert" testID="geometry-error">{error}</Text><Pressable style={styles.btn} disabled={submitting.current || !!modelMutation} onPress={load} testID="geometry-retry"><Text style={styles.btnText}>Retry</Text></Pressable></View> : null}
           {!loading && !error && !analysis ? <Pressable style={styles.btn} onPress={load} accessibilityRole="button" testID="geometry-start"><Text style={styles.btnText}>Analyse this model</Text></Pressable> : null}
           {message ? <Text style={styles.ok} testID="geometry-message">{message}</Text> : null}
-          {applied ? <View style={styles.actions}><Pressable style={styles.btn} disabled={submitting.current} onPress={() => { undoModelEdit(); setApplied(false); setMessage('Restored the previous revision.'); }} accessibilityRole="button" testID="geometry-undo"><Text style={styles.btnText}>Undo this change</Text></Pressable><Pressable style={styles.btn} disabled={submitting.current} onPress={load} accessibilityRole="button" testID="geometry-reanalyse"><Text style={styles.btnText}>Re-analyse</Text></Pressable></View> : null}
+          {applied ? <View style={styles.actions}><Pressable style={styles.btn} disabled={submitting.current || !!modelMutation} onPress={() => { undoModelEdit(); setApplied(false); setMessage('Restored the previous revision.'); }} accessibilityRole="button" testID="geometry-undo"><Text style={styles.btnText}>Undo this change</Text></Pressable><Pressable style={styles.btn} disabled={submitting.current || !!modelMutation} onPress={load} accessibilityRole="button" testID="geometry-reanalyse"><Text style={styles.btnText}>Re-analyse</Text></Pressable></View> : null}
           {analysis ? (
             <View>
               <Text style={styles.text} testID="geometry-summary">{partCount} connected part(s) · {analysis.summary.faces.toLocaleString()} faces · {integrity?.watertight ? 'watertight' : 'not watertight'}</Text>
@@ -351,7 +353,7 @@ export function GeometryPanel({ onPreview }: Props) {
                 <View style={styles.card} testID="geometry-legacy-axes">
                   <Text style={styles.cardTitle}>Legacy axes</Text>
                   <Text style={styles.text}>This model was calibrated before the axes were unified, so its calibration is kept as-is with Z as height. Standardize the axes to make height, width and depth match the viewer. Nothing is rescaled.</Text>
-                  <Pressable style={styles.btn} disabled={busy} onPress={() => void ask('standardize')} accessibilityRole="button" testID="geometry-standardize"><Text style={styles.btnText}>Standardize axes</Text></Pressable>
+                  <Pressable style={styles.btn} disabled={busy || !!modelMutation} onPress={() => void ask('standardize')} accessibilityRole="button" testID="geometry-standardize"><Text style={styles.btnText}>Standardize axes</Text></Pressable>
                 </View>
               ) : null}
               {analysis.recommendations.map((r, i) => <Text key={i} style={styles.text}>• {r.reason}</Text>)}
@@ -359,7 +361,7 @@ export function GeometryPanel({ onPreview }: Props) {
                 <View style={styles.cardWarn} testID="geometry-debris-card">
                   <Text style={styles.cardTitle}>{debrisCount} probable debris piece(s) detected</Text>
                   <Text style={styles.text}>Shown in orange in the viewer. Nothing is removed until you preview and confirm; the original revision is always kept.</Text>
-                  <Pressable style={styles.btn} disabled={busy} onPress={() => void ask('recommended')} accessibilityRole="button" testID="geometry-recommended"><Text style={styles.btnText}>Preview recommended cleanup ({debrisCount})</Text></Pressable>
+                  <Pressable style={styles.btn} disabled={busy || !!modelMutation} onPress={() => void ask('recommended')} accessibilityRole="button" testID="geometry-recommended"><Text style={styles.btnText}>Preview recommended cleanup ({debrisCount})</Text></Pressable>
                   <Pressable onPress={() => setShowFlagged(!showFlagged)} accessibilityRole="switch" accessibilityState={{ checked: showFlagged }} testID="geometry-show-flagged"><Text style={styles.link}>{showFlagged ? 'Flagged parts are shown in orange in the viewer (tap to hide)' : 'Show flagged parts in orange'}</Text></Pressable>
                 </View>
               ) : null}
@@ -367,7 +369,7 @@ export function GeometryPanel({ onPreview }: Props) {
                 <View style={styles.card}>
                   <Text style={styles.cardTitle}>Orientation</Text>
                   <Text style={styles.text}>{analysis.orientation.status === 'ambiguous' ? 'Orientation is ambiguous; no automatic change is suggested. ' : ''}{analysis.orientation.reason}</Text>
-                  {analysis.orientation.status === 'rotation_suggested' ? <Pressable style={styles.btn} disabled={busy} onPress={() => void ask('orient')} accessibilityRole="button" testID="geometry-orient"><Text style={styles.btnText}>Review orientation fix</Text></Pressable> : null}
+                  {analysis.orientation.status === 'rotation_suggested' ? <Pressable style={styles.btn} disabled={busy || !!modelMutation} onPress={() => void ask('orient')} accessibilityRole="button" testID="geometry-orient"><Text style={styles.btnText}>Review orientation fix</Text></Pressable> : null}
                 </View>
               ) : null}
               <View style={styles.card} testID="geometry-parts-card">
@@ -383,7 +385,7 @@ export function GeometryPanel({ onPreview }: Props) {
                     {analysis.components.map((c) => {
                       const on = selected.includes(c.id);
                       return (
-                        <Pressable key={c.id} style={[styles.part, on && styles.partOn]} disabled={submitting.current} onPress={() => toggle(c.id)} accessibilityRole="checkbox" accessibilityState={{ checked: on }} accessibilityLabel={`${CATEGORY_LABEL[c.category] || c.category} ${c.id}`} testID={`geometry-part-${c.id}`}>
+                        <Pressable key={c.id} style={[styles.part, on && styles.partOn]} disabled={submitting.current || !!modelMutation} onPress={() => toggle(c.id)} accessibilityRole="checkbox" accessibilityState={{ checked: on }} accessibilityLabel={`${CATEGORY_LABEL[c.category] || c.category} ${c.id}`} testID={`geometry-part-${c.id}`}>
                           <Text style={styles.partTitle}>{on ? '☑' : '☐'} {CATEGORY_LABEL[c.category] || c.category} · {c.id}</Text>
                           <Text style={styles.text}>{c.faces.toLocaleString()} faces{c.area_share != null ? ` · ${(c.area_share * 100).toFixed(1)}% of surface` : ''}{c.separation != null ? ` · gap ${c.separation.toFixed(3)}` : ''}</Text>
                           {c.reasons.map((r, i) => <Text key={i} style={styles.small}>{r}</Text>)}
@@ -392,8 +394,8 @@ export function GeometryPanel({ onPreview }: Props) {
                     })}
                     {analysis.components_truncated ? <Text style={styles.small}>Only the first 100 parts are listed.</Text> : null}
                     <View style={styles.actions}>
-                      <Pressable style={[styles.btnWarn, !selected.length && styles.disabled]} disabled={!selected.length || busy} onPress={() => void ask('remove')} accessibilityRole="button" testID="geometry-remove-selected"><Text style={styles.btnText}>Preview removal</Text></Pressable>
-                      <Pressable style={[styles.btn, !selected.length && styles.disabled]} disabled={!selected.length || busy} onPress={() => void ask('keep')} accessibilityRole="button" testID="geometry-keep-selected"><Text style={styles.btnText}>Keep only selected</Text></Pressable>
+                      <Pressable style={[styles.btnWarn, !selected.length && styles.disabled]} disabled={!selected.length || busy || !!modelMutation} onPress={() => void ask('remove')} accessibilityRole="button" testID="geometry-remove-selected"><Text style={styles.btnText}>Preview removal</Text></Pressable>
+                      <Pressable style={[styles.btn, !selected.length && styles.disabled]} disabled={!selected.length || busy || !!modelMutation} onPress={() => void ask('keep')} accessibilityRole="button" testID="geometry-keep-selected"><Text style={styles.btnText}>Keep only selected</Text></Pressable>
                       <Pressable style={[styles.btn, !selected.length && styles.disabled]} disabled={!selected.length || submitting.current} onPress={clearSelection} accessibilityRole="button" testID="geometry-clear-selection"><Text style={styles.btnText}>Clear selection</Text></Pressable>
                     </View>
                   </View>
@@ -415,7 +417,7 @@ export function GeometryPanel({ onPreview }: Props) {
               {projectId && modelUrl && revisionId && authToken ? (
                 <PrecisionThicknessPanel key={scopeKey} modelUrl={modelUrl} projectId={projectId}
                   revisionId={revisionId} authToken={authToken} calibrated={analysis.summary.scale_status === 'calibrated'}
-                  componentCount={analysis.summary.component_count} disabled={busy || !!pending} />
+                  componentCount={analysis.summary.component_count} disabled={busy || !!pending || (!!modelMutation && modelMutation !== "repair")} />
               ) : null}
               {pending ? (
                 <View style={styles.card} accessibilityRole="alert" testID="geometry-pending">
@@ -428,13 +430,13 @@ export function GeometryPanel({ onPreview }: Props) {
                       {pending.plan.dimension_change.warning ? <Text style={styles.warn} testID="geometry-dimension-warning">⚠ {pending.plan.dimension_change.warning}</Text> : <Text style={styles.small}>Overall measured size does not change.</Text>}
                       {pending.large ? <Text style={styles.warn}>⚠ This removes the main body or more than half of the model.</Text> : null}
                       <Text style={styles.small} testID="geometry-preview-status">{pending.status === 'ready' ? 'The viewer shows the result after cleanup.' : pending.status === 'original' ? 'The viewer shows the current model. Show the result preview before confirming.' : pending.status === 'error' ? 'The result preview is unavailable. Retry before confirming.' : 'Loading the result preview… Confirm will be available once it is displayed.'} The original revision stays in your history and can be restored with Undo or Reset.</Text>
-                      {pending.status === 'error' ? <View><Text style={styles.warn} testID="geometry-result-preview-error">{highlightError || 'Removal preview failed.'}</Text><Pressable disabled={submitting.current} onPress={() => void showPendingView(pending, 'result')} accessibilityRole="button" testID="geometry-retry-preview"><Text style={styles.link}>Retry result preview</Text></Pressable></View> : null}
-                      <Pressable disabled={submitting.current} onPress={() => void showPendingView(pending, pending.view === 'result' ? 'original' : 'result')} accessibilityRole="button" testID="geometry-pending-view"><Text style={styles.link}>{pending.view === 'result' ? 'Show current model' : 'Show result preview'}</Text></Pressable>
+                      {pending.status === 'error' ? <View><Text style={styles.warn} testID="geometry-result-preview-error">{highlightError || 'Removal preview failed.'}</Text><Pressable disabled={submitting.current || !!modelMutation} onPress={() => void showPendingView(pending, 'result')} accessibilityRole="button" testID="geometry-retry-preview"><Text style={styles.link}>Retry result preview</Text></Pressable></View> : null}
+                      <Pressable disabled={submitting.current || !!modelMutation} onPress={() => void showPendingView(pending, pending.view === 'result' ? 'original' : 'result')} accessibilityRole="button" testID="geometry-pending-view"><Text style={styles.link}>{pending.view === 'result' ? 'Show current model' : 'Show result preview'}</Text></Pressable>
                     </View>
                   ) : null}
                   <View style={styles.actions}>
                     <Pressable style={[styles.btnWarn, !canConfirm && styles.disabled]} disabled={!canConfirm} accessibilityState={{ disabled: !canConfirm }} onPress={() => void confirm()} accessibilityRole="button" testID="geometry-confirm"><Text style={styles.btnText}>{submitting.current ? 'Applying…' : 'Confirm'}</Text></Pressable>
-                    <Pressable style={styles.btn} disabled={submitting.current} onPress={cancelPending} accessibilityRole="button" testID="geometry-cancel"><Text style={styles.btnText}>Cancel</Text></Pressable>
+                    <Pressable style={styles.btn} disabled={submitting.current || !!modelMutation} onPress={cancelPending} accessibilityRole="button" testID="geometry-cancel"><Text style={styles.btnText}>Cancel</Text></Pressable>
                   </View>
                 </View>
               ) : null}
