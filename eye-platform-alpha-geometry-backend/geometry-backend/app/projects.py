@@ -125,7 +125,7 @@ class ProjectService:
             revision = self.repo.append_revision(
                 project["id"],
                 {
-                    "require_current_tip": job.get("provider") == "bounded-geometry-repair",
+                    "require_current_tip": job.get("provider") in {"bounded-geometry-repair", "bounded-region-edit"},
                     "id": uuid.uuid4().hex, "kind": {"generate": "generate", "edit": "edit", "calibrate": "calibration"}.get(job.kind, job.kind), "job_id": job["job_id"],
                     "model_artifact_id": glb["id"], "stl_artifact_id": stl["id"] if stl else None, "provider": result.get("engine"), "provider_kind": result.get("provider_kind"),
                     "change_kind": result.get("change_kind"), "summary": result.get("edit_summary") or result.get("notes"), "scale_status": result.get("scale_status") or "unknown",

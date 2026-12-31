@@ -1,4 +1,4 @@
-import type { RepairReport } from './intelligenceApi';
+import type { RepairReport, RegionReport } from './intelligenceApi';
 import { useSnapStore } from './useSnapStore';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Crypto from 'expo-crypto';
@@ -27,6 +27,7 @@ export type GeometryResponse = {
   operations?: string[];
   validation?: {
     repair_report?: RepairReport;
+    region_report?: RegionReport;
     watertight: boolean;
     mesh_integrity: { winding_consistent: boolean; body_count: number; vertices: number; faces: number };
     scale_status: 'unknown' | 'calibrated';

@@ -1,4 +1,4 @@
-import type { RepairReport } from './intelligenceApi';
+import type { RepairReport, RegionReport } from './intelligenceApi';
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
 import { Platform } from 'react-native';
@@ -42,6 +42,7 @@ export type ModelRevision = {
   calibration?: { axis: 'width' | 'depth' | 'height'; value_mm: number; source_measurement: string };
   validation?: {
     repair_report?: RepairReport;
+    region_report?: RegionReport;
     watertight: boolean;
     mesh_integrity: { winding_consistent: boolean; body_count: number; vertices: number; faces: number };
     scale_status: 'unknown' | 'calibrated';
@@ -91,9 +92,9 @@ type SnapState = {
   modelHistory: ModelRevision[];
   modelHistoryIndex: number;
   /** Transient, shared mutation lock; never persisted. */
-  modelMutation?: "repair" | "editor" | "cleanup";
-  beginModelMutation: (owner: "repair" | "editor" | "cleanup") => boolean;
-  endModelMutation: (owner: "repair" | "editor" | "cleanup") => void;
+  modelMutation?: "repair" | "editor" | "cleanup" | "region";
+  beginModelMutation: (owner: "repair" | "editor" | "cleanup" | "region") => boolean;
+  endModelMutation: (owner: "repair" | "editor" | "cleanup" | "region") => void;
   projectId?: string;
   projectName?: string;
   projectSyncError?: string;

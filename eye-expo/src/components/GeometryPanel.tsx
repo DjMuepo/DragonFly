@@ -7,6 +7,7 @@ import { VIEWER_PICK_EVENT, componentIdFromPick, type ViewerPickDetail } from '.
 import { revisionFromResult } from '../lib/revisionFromResult';
 import { useSnapStore } from '../lib/useSnapStore';
 import { PrecisionThicknessPanel } from './PrecisionThicknessPanel';
+import { RegionEditPanel } from './RegionEditPanel';
 
 type Props = { onPreview: (blob: Blob | null, status?: (state: PreviewViewerStatus) => void) => void };
 type PendingKind = 'remove' | 'keep' | 'recommended' | 'orient' | 'standardize';
@@ -418,6 +419,11 @@ export function GeometryPanel({ onPreview }: Props) {
                 <PrecisionThicknessPanel key={scopeKey} modelUrl={modelUrl} projectId={projectId}
                   revisionId={revisionId} authToken={authToken} calibrated={analysis.summary.scale_status === 'calibrated'}
                   componentCount={analysis.summary.component_count} disabled={busy || !!pending || (!!modelMutation && modelMutation !== "repair")} />
+              ) : null}
+              {projectId && modelUrl && revisionId && authToken ? (
+                <RegionEditPanel key={"region:" + scopeKey} modelUrl={modelUrl} projectId={projectId}
+                  revisionId={revisionId} authToken={authToken} eligible={analysis.summary.scale_status === 'calibrated' && analysis.summary.component_count === 1 && analysis.summary.integrity.watertight}
+                  disabled={busy || !!pending || (!!modelMutation && modelMutation !== "region")} />
               ) : null}
               {pending ? (
                 <View style={styles.card} accessibilityRole="alert" testID="geometry-pending">

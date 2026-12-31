@@ -425,4 +425,54 @@ for index in (tube_before["cursor_index"], view["cursor_index"]):
     assert client.put(f"/v1/projects/{tube_project}/cursor", headers=H, json={"index": index}).json()["project"]["cursor_index"] == index
 assert tube_path.read_bytes() == original_bytes and len(PROVIDER_CALLS) == tube_calls and ir.HEAVY._value == 1
 print("intelligent repair: validated preview, invalid/stale confirmation refused, saved GLB/STL, report, original intact and undo/redo; no paid calls")
+# Phase 3.5: pick a face on the calibrated repaired tube, preview without mutation,
+# reject unauthorized/stale/unconfirmed requests and save a new undoable revision.
+region_path = main.MODELS_DIR / name_of(repaired["model_url"])
+region_bytes = region_path.read_bytes()
+region_url = f"/v1/projects/{tube_project}/models/{region_path.name}/region-preview"
+from app.region_edit import plan_region
+loaded = ga.load_mesh_preserving(region_path)
+summary = ga.analyze_mesh(loaded, "calibrated", 1000.)["summary"]
+mesh = loaded.mesh
+for fi in np.linspace(0, len(mesh.faces)-1, 48, dtype=int):
+    spec = {"operation":"push_out", "point":mesh.triangles_center[fi].tolist(), "normal":mesh.face_normals[fi].tolist(),
+            "radius_mm":5., "amount_mm":.1, "minimum_mm":1.}
+    try:
+        plan_region(loaded, summary, spec)
+        break
+    except ValueError:
+        pass
+else:
+    raise AssertionError("No allowed region on tube fixture")
+req = {"revision_id":repaired["revision_id"], "spec":spec}
+assert client.post(region_url, json=req).status_code == 401
+assert client.post(region_url, json=req, headers=auth(other)).status_code in (403,404)
+p = client.post(region_url, json=req, headers=H)
+assert p.status_code == 200 and p.json()["status"] == "preview", p.text
+candidate = p.json()
+assert candidate["report"]["selected_after_mm"] > candidate["report"]["selected_before_mm"]
+assert region_path.read_bytes() == region_bytes
+assert client.get(f"/v1/projects/{tube_project}",headers=H).json()["project"]["revision_count"] == view["revision_count"]
+body = {"label":"tube","project_id":tube_project,"model_url":repaired["model_url"],"base_revision_id":repaired["revision_id"],"spec":spec,"preview_id":candidate["preview_id"],"confirm":False}
+assert client.post("/v1/geometry/region-edit",headers={**H,**key()},json=body).status_code == 422
+body["confirm"] = True
+bad = client.post("/v1/geometry/region-edit",headers={**H,**key()},json={**body,"preview_id":"0"*64})
+assert bad.status_code == 202 and wait(bad.json()["job_id"],token)["status"] == "error"
+saved = client.post("/v1/geometry/region-edit",headers={**H,**key()},json=body)
+assert saved.status_code == 202, saved.text
+done = wait(saved.json()["job_id"],token)
+assert done["status"] == "done", done
+result = done["result"]
+assert result["validation"]["region_report"] == candidate["report"]
+local = ga.load_mesh_preserving(main.MODELS_DIR/name_of(result["model_url"])).mesh
+np.testing.assert_array_equal(local.faces, clean.faces)
+assert local.is_watertight and local.is_winding_consistent
+assert region_path.read_bytes() == region_bytes and tube_path.read_bytes() == original_bytes
+assert client.post(region_url,json=req,headers=H).status_code == 409
+last_view = client.get(f"/v1/projects/{tube_project}",headers=H).json()["project"]
+assert last_view["revision_count"] == view["revision_count"] + 1
+for i in (view["cursor_index"],last_view["cursor_index"]):
+    assert client.put(f"/v1/projects/{tube_project}/cursor",headers=H,json={"index":i}).json()["project"]["cursor_index"] == i
+assert len(PROVIDER_CALLS) == tube_calls and ir.HEAVY._value == 1
+print("local surface editing: read-only preview, authorization, confirmation, fingerprint, persistent revision and undo/redo")
 print("geometry_concurrency_test OK")

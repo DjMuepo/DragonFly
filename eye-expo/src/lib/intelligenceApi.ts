@@ -183,3 +183,32 @@ export const applyRepair = (p: { modelUrl: string; projectId: string; revisionId
   model_url: p.modelUrl, project_id: p.projectId, base_revision_id: p.revisionId, label: p.label || 'Object',
   threshold_mm: p.threshold, sample_index: p.sampleIndex, preview_id: p.previewId, confirm: true,
 });
+
+export type RegionOperation = 'smooth' | 'reduce_bump' | 'push_out' | 'push_in' | 'thicken';
+export type RegionSpec = {
+  operation: RegionOperation; point: [number, number, number]; normal: [number, number, number];
+  radius_mm: number; amount_mm: number; minimum_mm: number;
+};
+export type RegionReport = {
+  operation: RegionOperation; radius_mm: number; amount_mm: number; minimum_mm: number;
+  moved_vertices: number; maximum_movement_mm: number; bounds_preserved: boolean;
+  bounds_before_mm: number[]; bounds_after_mm: number[];
+  selected_before_mm: number; selected_after_mm: number; sampled_before_mm: number; sampled_after_mm: number;
+  valid_samples: number; contact_pairs_checked: number; roughness_before_mm: number | null;
+  roughness_after_mm: number | null; watertight: boolean; limitation: string;
+};
+export type RegionPreview = {
+  status: 'preview' | 'not_available'; revision_id: string; reason?: string;
+  preview_id?: string; spec?: RegionSpec; report?: RegionReport; preview_glb_base64?: string;
+};
+export async function fetchRegionPreview(modelUrl: string, revisionId: string, spec: RegionSpec, signal?: AbortSignal): Promise<RegionPreview> {
+  const res = await parse(await fetch(`${modelPath(modelUrl)}/region-preview`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ revision_id: revisionId, spec }), signal, cache: 'no-store',
+  }));
+  return res.json();
+}
+export const applyRegionEdit = (p: { modelUrl: string; projectId: string; revisionId: string; label?: string; spec: RegionSpec; previewId: string }) => postJob('/v1/geometry/region-edit', {
+  model_url: p.modelUrl, project_id: p.projectId, base_revision_id: p.revisionId, label: p.label || 'Object',
+  spec: p.spec, preview_id: p.previewId, confirm: true,
+});

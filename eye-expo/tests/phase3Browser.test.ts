@@ -50,7 +50,7 @@ class MockBackend {
   currentIdForModel = '';
 
   analysis(name: string) {
-    const cleaned = /cleaned|oriented|edited|calibrated|repaired/.test(name);
+    const cleaned = /cleaned|oriented|edited|calibrated|repaired|region/.test(name);
     const rev = this.revisions.find((r) => r.model_name === name)!;
     const dims = rev.validation.dimensions_mm || rev.validation.dimensions_model_units;
     const components = cleaned
@@ -60,7 +60,7 @@ class MockBackend {
         { id: 'c_debris0001', category: 'probable_floating_debris', reasons: ['Detached from the main body (gap 0.85 of the model size).', 'Tiny surface share (1.5%).'], faces: 10, vertices: 5, area_share: 0.015, separation: 0.85 },
         { id: 'c_debris0002', category: 'probable_floating_debris', reasons: ['Detached from the main body.'], faces: 10, vertices: 5, area_share: 0.015, separation: 0.6 },
       ];
-    const upright = /oriented|edited|calibrated|repaired/.test(name);
+    const upright = /oriented|edited|calibrated|repaired|region/.test(name);
     return {
       ok: true, revision_id: rev.id, revision_seq: rev.seq,
       summary: { component_count: components.length, vertices: 100, faces: 200, scale_status: rev.scale_status, integrity: { watertight: true, boundary_edges: 0, nonmanifold_edges: 0, degenerate_faces: 0 }, dimensions_mm: null, labelled_extents: { width: dims.width, height: dims.height, depth: dims.depth }, labelled_dimensions_mm: rev.scale_status === 'calibrated' ? { width: dims.width, height: dims.height, depth: dims.depth } : null, axis_frame: { convention: 'y_up', up_axis: 'y', width_axis: 'x', depth_axis: 'z', height_axis: 'y' } },
@@ -97,6 +97,9 @@ class MockBackend {
     return { threshold_mm: threshold, valid_samples: 120, attempted: adjusted.length, total_below_before: 10, total_below_after: 10 - adjusted.length, minimum_before_mm: 2, minimum_after_mm: 2, adjusted, skipped: [], unattempted: 10 - adjusted.length, maximum_movement_mm: .4, moved_vertices: 8, contact_pairs_checked: 20, watertight: true, bounds_preserved: true, limitation: 'Sampled checks only; printability is not verified.' };
   }
 
+  regionReport(spec: any) {
+    return {operation:spec.operation,radius_mm:spec.radius_mm,amount_mm:spec.amount_mm,minimum_mm:spec.minimum_mm,moved_vertices:14,maximum_movement_mm:.1,bounds_preserved:true,bounds_before_mm:[40,120,40],bounds_after_mm:[40,120,40],selected_before_mm:3,selected_after_mm:3.1,sampled_before_mm:2,sampled_after_mm:2,valid_samples:120,contact_pairs_checked:20,roughness_before_mm:null,roughness_after_mm:null,watertight:true,limitation:'Sampled checks only.'};
+  }
   async handle(route: Route) {
     const request = route.request();
     const url = new URL(request.url());
@@ -143,6 +146,11 @@ class MockBackend {
         const revision = this.revisions.find((r) => r.model_name === name);
         if (!revision || revision.id !== query.revision_id) return json({ detail: { code: 'revision_stale', message: 'Revision changed.' } }, 409);
         return route.fulfill({ status: 200, contentType: 'model/gltf-binary', body: 'glTF-thin-samples' });
+      }
+      if (sub === 'region-preview') {
+        const revision = this.revisions[this.cursor];
+        if (revision.id !== body.revision_id || revision.model_name !== name) return json({detail:'Revision changed.'},409);
+        return json({status:'preview',revision_id:revision.id,spec:body.spec,preview_id:'b'.repeat(64),report:this.regionReport(body.spec),preview_glb_base64:Buffer.from('glTF-region-preview').toString('base64')});
       }
       if (sub === 'repair-preview') {
         const revision = this.revisions[this.cursor];
@@ -194,6 +202,12 @@ class MockBackend {
       const rev = this.addRevision('calibration', 'calibration', 'bottle-calibrated.glb', { width: Math.round(value / 3 * 100) / 100, height: value, depth: Math.round(value / 3 * 100) / 100 }, 'calibrated', `Calibrated height to ${value} mm.`, { calibration: { axis: 'height', value_mm: value, source_measurement: body.measurement } });
       return json(this.jobResult(rev), 202);
     }
+    if (p === '/v1/geometry/region-edit' && method === 'POST') {
+      const source = this.revisions[this.cursor];
+      if (!body.confirm || body.preview_id !== 'b'.repeat(64) || body.base_revision_id !== source.id || this.cursor !== this.revisions.length - 1) return json({detail:'Preview invalid.'},409);
+      const rev = this.addRevision('edit','deterministic_edit','bottle-region.glb',source.validation.dimensions_mm,'calibrated','Local edit; original kept.',{calibration:source.calibration,validation:{region_report:this.regionReport(body.spec)}});
+      return json(this.jobResult(rev),202);
+    }
     if (p === '/v1/geometry/repair' && method === 'POST') {
       const source = this.revisions[this.cursor];
       if (!body.confirm || body.preview_id !== 'a'.repeat(64) || body.base_revision_id !== source.id || this.cursor !== this.revisions.length - 1) return json({ detail: { code: 'revision_stale', message: 'Preview invalid.' } }, 409);
@@ -221,6 +235,7 @@ async function installMocks(context: BrowserContext, backend: MockBackend) {
       static get observedAttributes() { return ['src']; }
       loaded = false;
       version = 0;
+      positionAndNormalFromPoint() { return {position:{x:.01,y:.02,z:.03},normal:{x:1,y:0,z:0}}; }
       attributeChangedCallback(name, oldValue, source) {
         const version = ++this.version;
         this.loaded = false;
@@ -579,6 +594,34 @@ async function run() {
     await byId(page, 'editor-redo').click();
     await byId(page, 'saved-repair-report').waitFor({ timeout: 15000 });
     pass('validated repair preview/cancel/confirm, persistent report and undo/redo');
+
+    // Phase 3.5: tap, interpret a bounded command, preview, invalidate, save, and undo.
+    await byId(page,'region-open').click();
+    await page.waitForFunction(() => (document.querySelector('[data-testid="region-selection-viewer"] model-viewer') as any)?.loaded === true);
+    assert(await byId(page,'region-preview').isDisabled(),'local edit requires selection');
+    await byId(page,'region-selection-viewer').locator('model-viewer').evaluate(el => {
+      for (const type of ['pointerdown','pointerup']) el.dispatchEvent(new PointerEvent(type,{isPrimary:true,pointerId:1,clientX:50,clientY:50,bubbles:true}));
+    });
+    await waitForText(page,'Surface selected');
+    await byId(page,'region-command').fill('Push out by 0.1 mm');
+    await byId(page,'region-command-use').click();
+    await byId(page,'region-preview').click();
+    await byId(page,'region-preview-result').waitFor({timeout:15000});
+    const region = await waitForCall(backend,c=>c.path.endsWith('/region-preview'),'region preview');
+    assert(region.body.revision_id==='r5' && region.body.spec.operation==='push_out' && region.body.spec.amount_mm===.1,'selected region and parsed instruction');
+    assert((await persistedState(page)).modelHistory.length===6,'preview remains read-only');
+    await byId(page,'region-amount').fill('0.2');
+    await byId(page,'region-preview-result').waitFor({state:'hidden'});
+    await byId(page,'region-preview').click();
+    await byId(page,'region-preview-result').waitFor({timeout:15000});
+    await byId(page,'region-apply').click({timeout:15000});
+    await byId(page,'region-saved').waitFor({timeout:15000});
+    assert((await persistedState(page)).modelHistory.length===7,'new region revision');
+    await byId(page,'editor-undo').click();
+    await byId(page,'region-saved').waitFor({state:'hidden'});
+    await byId(page,'editor-redo').click();
+    await byId(page,'region-saved').waitFor({timeout:15000});
+    pass('local editor selection, command, preview invalidation, save and undo/redo');
 
     // 9. Reset returns to the original generation
     await byId(page, 'editor-reset').click();

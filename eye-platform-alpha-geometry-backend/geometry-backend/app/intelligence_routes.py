@@ -12,7 +12,7 @@ import threading
 import time
 from io import BytesIO
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 from urllib.parse import urlparse
 
 import numpy as np
@@ -30,6 +30,7 @@ from .precision_thickness import estimate_thickness, thickness_preview, MIN_THRE
 from .local_inspection import selected_sample, inspection_scene, smoothing_trial
 from .local_thickening import thickening_trial
 from .geometry_repair import plan_repair, repair_fingerprint
+from .region_edit import plan_region, region_fingerprint
 from .mesh_factory import infer_preset, slugify
 from .physical_units import load_scale_metadata, save_scale_metadata, write_stl
 from .projects import ProjectError
@@ -115,6 +116,30 @@ class RepairRequest(BaseModel):
     confirm: bool = False
 
 
+class RegionSpec(BaseModel):
+    operation: Literal["smooth", "reduce_bump", "push_out", "push_in", "thicken"]
+    point: tuple[float, float, float]
+    normal: tuple[float, float, float]
+    radius_mm: float = Field(ge=3, le=10)
+    amount_mm: float = Field(ge=.05, le=.5)
+    minimum_mm: float = Field(ge=.1, le=100)
+
+
+class RegionPreviewRequest(BaseModel):
+    revision_id: str = Field(min_length=1)
+    spec: RegionSpec
+
+
+class RegionEditRequest(BaseModel):
+    label: str = "Object"
+    model_url: str
+    project_id: str
+    base_revision_id: str = Field(min_length=1)
+    spec: RegionSpec
+    preview_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    confirm: bool = False
+
+
 def _fail(status: int, code: str, message: str):
     raise HTTPException(status_code=status, detail={"code": code, "message": message})
 
@@ -179,7 +204,7 @@ def install(m) -> None:
             "provider": caps,
             "multi_view_inference": caps["multi_view_inference"],
             "note": "The reconstruction provider reads exactly one photo. Extra photos help you pick the best view but do not change the reconstruction." if not caps["multi_view_inference"] else "",
-            "features": ["photo_check", "isolation_preview", "confirmed_crop", "geometry_analysis", "component_cleanup", "cleanup_plan", "orientation", "quality_report", "axis_frame", "busy_retry_after", "component_pick_overlay", "conservative_isolation_v2", "sampled_thickness_v1", "thin_sample_preview_v1", "bounded_repair_v1"],
+            "features": ["photo_check", "isolation_preview", "confirmed_crop", "geometry_analysis", "component_cleanup", "cleanup_plan", "orientation", "quality_report", "axis_frame", "busy_retry_after", "component_pick_overlay", "conservative_isolation_v2", "sampled_thickness_v1", "thin_sample_preview_v1", "bounded_repair_v1", "bounded_region_edit_v1"],
             "concurrency": {"heavy_slots": 1, "busy_wait_seconds": HEAVY_WAIT_SECONDS, "busy_max_waiters": HEAVY_MAX_WAITERS, "busy_retry_after_seconds": HEAVY_RETRY_AFTER_SECONDS},
         }
 
@@ -398,13 +423,18 @@ def install(m) -> None:
     def run_repair(job_id, base_url, label, path, payload):
         job = m.JOBS[job_id]
         job.update(status="processing", progress=35)
-        out = MODELS_DIR / f"{slugify(label)}-repair-{job_id}.glb"
+        is_region = isinstance(payload, RegionEditRequest)
+        engine = "bounded-region-edit" if is_region else "bounded-geometry-repair"
+        out = MODELS_DIR / f"{slugify(label)}-{'region' if is_region else 'repair'}-{job_id}.glb"
         try:
             if not HEAVY.acquire(timeout=60):
                 raise ValueError("The geometry service is busy. Preview again and retry.")
             try:
                 require_repair_tip(payload.project_id, payload.base_revision_id)
-                report, mesh, _, metadata, preview_id = repair_candidate(path, payload.project_id, payload.base_revision_id, payload.threshold_mm, payload.sample_index)
+                if is_region:
+                    report, mesh, _, metadata, preview_id = region_candidate(path, payload.project_id, payload.base_revision_id, payload.spec)
+                else:
+                    report, mesh, _, metadata, preview_id = repair_candidate(path, payload.project_id, payload.base_revision_id, payload.threshold_mm, payload.sample_index)
                 if preview_id != payload.preview_id:
                     raise ValueError("The validated candidate changed. Preview again before saving.")
                 mesh.export(out, file_type="glb")
@@ -416,11 +446,11 @@ def install(m) -> None:
                 write_stl(restored, out.with_suffix(".stl"), metadata.frame, 1000.)
                 save_scale_metadata(out, metadata)
                 validation = validation_for(restored, metadata)
-                validation["repair_report"] = report
+                validation["region_report" if is_region else "repair_report"] = report
                 validation["warnings"].append(report["limitation"])
-                summary = f"Validated bounded repair of {len(report['adjusted'])} sampled location(s). Paired samples below threshold: {report['total_below_before']} → {report['total_below_after']}. Original revision kept."
+                summary = f"Validated local {report['operation'].replace('_', ' ')} edit. Original revision kept." if is_region else f"Validated bounded repair of {len(report['adjusted'])} sampled location(s). Paired samples below threshold: {report['total_below_before']} → {report['total_below_after']}. Original revision kept."
                 # Persistence also verifies current tip inside the revision transaction.
-                finish(job, base_url, label, out, metadata, summary, ["bounded sampled thickness repair"], validation, engine="bounded-geometry-repair")
+                finish(job, base_url, label, out, metadata, summary, ["bounded local surface edit" if is_region else "bounded sampled thickness repair"], validation, engine=engine)
             finally:
                 HEAVY.release()
         except (ValueError, HTTPException) as error:
@@ -434,6 +464,42 @@ def install(m) -> None:
                 for file in (out, out.with_suffix(".stl"), out.with_suffix(".metadata.json")):
                     if RUNTIME.repo.get_artifact_by_filename(file.name) is None:
                         file.unlink(missing_ok=True)
+
+    def region_candidate(path, project_id, revision_id, spec):
+        loaded, analysis, metadata = analyse_path(path)
+        values = spec.model_dump(mode="json")
+        report, mesh, scene = plan_region(loaded, analysis["summary"], values)
+        preview_id = region_fingerprint(project_id, revision_id, loaded.sha256, metadata, values, mesh)
+        return report, mesh, scene, metadata, preview_id
+
+    @app.post("/v1/projects/{project_id}/models/{model_name}/region-preview")
+    def region_preview(project_id: str, model_name: str, payload: RegionPreviewRequest, auth=Depends(required)):
+        _, _, path = resolve(auth, project_id, model_name, payload.revision_id)
+        require_repair_tip(project_id, payload.revision_id)
+        def work():
+            try:
+                report, _, scene, _, preview_id = region_candidate(path, project_id, payload.revision_id, payload.spec)
+            except ValueError as error:
+                return {"status": "not_available", "revision_id": payload.revision_id, "reason": str(error)}
+            require_repair_tip(project_id, payload.revision_id)
+            return {"status": "preview", "revision_id": payload.revision_id, "preview_id": preview_id,
+                    "spec": payload.spec.model_dump(mode="json"), "report": report,
+                    "preview_glb_base64": base64.b64encode(scene.export(file_type="glb")).decode("ascii")}
+        return Response(json.dumps(guarded(work)), media_type="application/json", headers={"Cache-Control": "no-store"})
+
+    @app.post("/v1/geometry/region-edit", response_model=m.GeometryJobResponse, status_code=202)
+    def region_edit(payload: RegionEditRequest, request: Request, background: BackgroundTasks,
+                    idempotency_key: Optional[str] = Header(default=None), auth=Depends(required)):
+        if not payload.confirm:
+            _fail(422, "confirmation_required", "Confirm the validated local edit preview before saving.")
+        filename = Path(urlparse(payload.model_url).path).name
+        _, _, path = resolve(auth, payload.project_id, filename, payload.base_revision_id)
+        require_repair_tip(payload.project_id, payload.base_revision_id)
+        label = m.classify_label(payload.label)
+        fingerprint = hashlib.sha256(payload.model_dump_json().encode()).hexdigest()
+        return m._queue_derived_job(request, background, "edit", "bounded-region-edit", "deterministic_edit",
+                                    auth, payload.model_url, payload.project_id, idempotency_key, fingerprint,
+                                    run_repair, label, path, payload)
 
     @app.get("/v1/projects/{project_id}/models/{model_name}/quality-report")
     def quality_report(project_id: str, model_name: str, auth=Depends(required)):
