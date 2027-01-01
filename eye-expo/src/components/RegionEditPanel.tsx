@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Keyboard, Platform, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { fetchProjectArtifact } from '../lib/artifactClient';
 import { applyRegionEdit, fetchRegionPreview, type RegionOperation, type RegionPreview, type RegionSpec } from '../lib/intelligenceApi';
 import { readSurfacePick, parseRegionCommand, type SurfacePick } from '../lib/regionCommands';
@@ -62,6 +62,7 @@ export function RegionEditPanel({ projectId, revisionId, modelUrl, authToken, el
   const [op, setOp] = useState<RegionOperation>('smooth');
   const [amount, setAmount] = useState('0.2'), [radius, setRadius] = useState('5'), [floor, setFloor] = useState('3');
   const [command, setCommand] = useState('');
+  const [commandFeedback, setCommandFeedback] = useState<{ kind: 'success' | 'error'; message: string } | null>(null);
   const [busy, setBusy] = useState(false), [saving, setSaving] = useState(false), [ready, setReady] = useState(false);
   const [error, setError] = useState('');
   const [preview, setPreview] = useState<{ result: RegionPreview; blob: Blob; spec: RegionSpec } | null>(null);
@@ -84,12 +85,25 @@ export function RegionEditPanel({ projectId, revisionId, modelUrl, authToken, el
       .catch(e => { if (!abort.signal.aborted) setError(e instanceof Error ? e.message : 'Could not load selection viewer.'); });
     return () => abort.abort();
   }, [open, eligible, modelUrl, authToken]);
-  useEffect(() => { if (disabled || !eligible || !latest) invalidate(); }, [disabled, eligible, latest]);
+  useEffect(() => { if (disabled || !eligible || !latest) { invalidate(); setCommandFeedback(null); } }, [disabled, eligible, latest]);
   const numeric = (str: string, min: number, max: number) => /^\d*\.?\d+$/.test(str.trim()) && Number(str) >= min && Number(str) <= max;
   const valid = !!point && numeric(amount, .05, .5) && numeric(radius, 3, 10) && numeric(floor, .1, 100);
   const locked = disabled || saving || !eligible || !latest;
-  const edit = (fn: () => void) => { if (savingRef.current || locked) return; invalidate(); fn(); };
+  const edit = (fn: () => void) => { if (savingRef.current || locked) return; invalidate(); setCommandFeedback(null); fn(); };
   const choose = (id: RegionOperation) => edit(() => { setOp(id); if (id === 'thicken') setRadius('5'); });
+  const useInstruction = () => edit(() => {
+    Keyboard.dismiss();
+    const parsed = parseRegionCommand(command);
+    if (!parsed) {
+      setCommandFeedback({ kind: 'error', message: 'Instruction not recognized or outside the 0.05–0.5 mm limit. Settings unchanged. Try: Push out this by 0.2 mm; Smooth this area; Reduce this bump; Thicken by 0.2 mm.' });
+      return;
+    }
+    setOp(parsed.operation); setAmount(String(parsed.amount));
+    if (parsed.operation === 'thicken') setRadius('5');
+    const label = choices.find(c => c.id === parsed.operation)!.label;
+    const amountLabel = parsed.operation === 'thicken' ? 'chord increase' : 'maximum movement';
+    setCommandFeedback({ kind: 'success', message: `Instruction applied: ${label} · ${parsed.amount} mm ${amountLabel}. ${point ? 'Tap Preview local edit to check the result.' : 'Select a surface, then tap Preview local edit.'}` });
+  });
   const previewEdit = async () => {
     if (!scope() || locked || !valid || !point || controller.current) return;
     invalidate();
@@ -133,21 +147,23 @@ export function RegionEditPanel({ projectId, revisionId, modelUrl, authToken, el
     <Text style={styles.title}>Local surface editing</Text>
     {saved ? <Text style={styles.text} testID="region-saved">Saved local {saved.operation.replace(/_/g, ' ')} edit as a new revision. Undo and Redo are available.</Text> : null}
     {Platform.OS !== 'web' || !eligible ? <Text style={styles.text}>Use the web viewer and calibrate a watertight single-part model first.</Text> : <>
-      {button(open ? 'Close local editor' : 'Open local editor', () => { invalidate(); setPoint(null); setOpen(!open); }, saving, 'region-open')}
+      {button(open ? 'Close local editor' : 'Open local editor', () => { invalidate(); setCommandFeedback(null); setPoint(null); setOpen(!open); }, saving, 'region-open')}
       {open ? <>
         <Text style={styles.text}>Rotate to the area, then tap the surface. Gold marks the selection. Changes are limited to the nearby connected patch.</Text>
         {source ? <LocalViewer blob={source} pick={point} testID="region-selection-viewer" onPick={p => edit(() => { setPoint(p); if (!p) setError('No surface was picked. Tap a visible face.'); })} /> : !error ? <ActivityIndicator color="#18c6d1" /> : null}
         <Text style={styles.text} testID="region-pick-status">{point ? 'Surface selected' : 'No surface selected'}</Text>
         <View style={styles.row}>{choices.map(c => button(c.label, () => choose(c.id), locked, 'region-op-' + c.id, op === c.id))}</View>
         <Text style={styles.text}>Or enter a supported local instruction:</Text>
-        <TextInput style={styles.input} value={command} onChangeText={setCommand} editable={!locked} placeholder="Smooth this area" placeholderTextColor="#a6b2c9" testID="region-command" />
-        {button('Use instruction', () => edit(() => { const parsed = parseRegionCommand(command); if (!parsed) { setError('Try: Smooth this area; Reduce this bump; Push out by 0.2 mm; Thicken by 0.2 mm. Select the location yourself.'); return; } setOp(parsed.operation); setAmount(String(parsed.amount)); if (parsed.operation === 'thicken') setRadius('5'); }), locked, 'region-command-use')}
+        <TextInput style={styles.input} value={command} onChangeText={v => edit(() => setCommand(v))} onSubmitEditing={useInstruction} returnKeyType="done" editable={!locked} placeholder="Push out this by 0.2 mm" placeholderTextColor="#a6b2c9" testID="region-command" />
+        {button('Use instruction', useInstruction, locked, 'region-command-use')}
+        {commandFeedback ? <Text style={commandFeedback.kind === 'error' ? styles.warn : styles.success} accessibilityLiveRegion="polite" accessibilityRole={commandFeedback.kind === 'error' ? 'alert' : undefined} testID="region-command-feedback">{commandFeedback.message}</Text> : null}
         <Text style={styles.text}>{op === 'thicken' ? 'Target chord increase' : 'Maximum surface movement'} (0.05–0.5 mm)</Text>
         <TextInput style={styles.input} keyboardType="decimal-pad" value={amount} onChangeText={v => edit(() => setAmount(v))} editable={!locked} testID="region-amount" />
         <Text style={styles.text}>Neighborhood radius (3–10 mm)</Text>
         <TextInput style={styles.input} keyboardType="decimal-pad" value={op === 'thicken' ? '5' : radius} onChangeText={v => edit(() => setRadius(v))} editable={!locked && op !== 'thicken'} testID="region-radius" />
         <Text style={styles.text}>Sample protection threshold (mm; not a print recommendation)</Text>
         <TextInput style={styles.input} keyboardType="decimal-pad" value={floor} onChangeText={v => edit(() => setFloor(v))} editable={!locked} testID="region-floor"/>
+        <Text style={styles.text} testID="region-active-edit">Preview action: {choices.find(c => c.id === op)!.label}</Text>
         {button(busy ? 'Checking geometry…' : 'Preview local edit', () => void previewEdit(), locked || busy || !valid, 'region-preview')}
         {report && preview ? <View testID="region-preview-result" style={styles.card}>
           <Text style={styles.title}>Validated candidate</Text>
@@ -171,6 +187,7 @@ const styles = StyleSheet.create({
   card: { backgroundColor: '#1b2340', borderRadius: 12, padding: 12, gap: 10 },
   title: { color: '#fff', fontWeight: '700', fontSize: 18 },
   text: { color: '#c5cde4', fontSize: 15, lineHeight: 21 },
+  success: { color: '#8ae6d5', fontWeight: '600', fontSize: 15, lineHeight: 21 },
   warn: { color: '#ffd16d', fontSize: 15, lineHeight: 21 },
   row: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   btn: { backgroundColor: '#18c6d1', borderRadius: 10, padding: 12, minHeight: 44, justifyContent: 'center' },

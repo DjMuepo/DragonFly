@@ -184,7 +184,7 @@ export default function ViewerScreen() {
   };
 
   return (
-    <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+    <ScrollView style={styles.container} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
       <Text style={styles.title}>3D Preview</Text>
       <Text style={styles.subtitle}>{generatedModelName || `${targetLabel || 'Object'} model`}</Text>
       <View key={modelUrl || 'unavailable'} style={styles.viewerBox} testID="viewer-box">

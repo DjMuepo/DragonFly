@@ -4,7 +4,10 @@ assert.deepEqual(parseRegionCommand('Smooth this area'), { operation: 'smooth', 
 assert.deepEqual(parseRegionCommand('Reduce this bump'), { operation: 'reduce_bump', amount: .2 });
 assert.deepEqual(parseRegionCommand('Push out by 0.3 mm'), { operation: 'push_out', amount: .3 });
 assert.deepEqual(parseRegionCommand('Thicken this chord by .2 mm'), { operation: 'thicken', amount: .2 });
-for (const cmd of ['Remove the entire rim', 'Make it larger', 'Push out by 2 mm', 'Smooth then push in by .2 mm']) assert.equal(parseRegionCommand(cmd), null);
+for (const cmd of ['Push out this by 0.2 mm', 'Push out this surface by .2mm', 'Push out this chord by .2 mm', 'Please push this area out by 0.2 millimeters.']) assert.deepEqual(parseRegionCommand(cmd), { operation: 'push_out', amount: .2 });
+assert.deepEqual(parseRegionCommand('Push this patch in by .1 mm'), { operation: 'push_in', amount: .1 });
+assert.deepEqual(parseRegionCommand('Thicken this surface by 0.5 mm'), { operation: 'thicken', amount: .5 });
+for (const cmd of ['Push out by 0.04 mm', 'Push out by 0.2 cm', 'Push out by 0.2', 'Push out the whole model by .2 mm', 'Push out and smooth by .2 mm', 'Remove the entire rim', 'Make it larger', 'Push out by 2 mm', 'Smooth then push in by .2 mm']) assert.equal(parseRegionCommand(cmd), null);
 assert.deepEqual(readSurfacePick({ positionAndNormalFromPoint: () => ({ position: {x:.01,y:.02,z:.03}, normal:{x:0,y:1,z:0} }) }, 3, 4), {point:[.01,.02,.03],normal:[0,1,0]});
 assert.equal(readSurfacePick({},0,0), null);
 assert.equal(readSurfacePick({positionAndNormalFromPoint: () => ({position:{x:NaN,y:0,z:0},normal:{x:0,y:0,z:1}})},0,0),null);
